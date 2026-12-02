@@ -1,9 +1,10 @@
-import unittest, math
+import unittest, math, itertools
+from unittest.mock import patch
 import numpy as np
 from tinygrad import Tensor, dtypes, nn, UOp, TinyJit
 from tinygrad.llm.model import (
   GatedDeltaNetBlock, SSMConfig, TransformerBlock, TransformerConfig, MLATransformerBlock, Indexer, IndexerConfig,
-  HyperConnection, HCConfig, AttentionResidual, GatedResidual, PLELayer, PLEConfig, Compressor,
+  HyperConnection, HCConfig, AttentionResidual, GatedResidual, PLELayer, PLEConfig, Compressor, DFlashConfig, Transformer, _spec_sample,
   apply_rope as apply_rope_new, precompute_freqs_cis, pairwise_topk, short_conv, RelAttnConfig, RelAttentionBlock, sink_attention,
 )
 from tinygrad.llm.gguf import GGUFPackedTable
@@ -256,7 +257,7 @@ class TestAttention(unittest.TestCase):
     # each head adds its taps to the conv weight, out = (x + conv) / sqrt(5)
     ra = RelAttnConfig(length=4, extent=8, qk_clip=5.0, rel_clip=5.0, log_scale_floor=2, log_scale_alpha=0.5, conv_kernel=2)
     block, conv = RelAttentionBlock(self._make_config(n_kv_heads=2, rel_attn=ra)), {"weight": Tensor([[1., 0.], [0., 1.], [1., 1.], [0., 0.]])}
-    block.conv_states, block.initial = {conv["weight"]: Tensor([[[1., 2., 3., 4.]]]).contiguous().realize()}, Tensor(False)
+    block.conv_states, block.start_pos = {conv["weight"]: Tensor([[[1., 2., 3., 4.], [0.]*4, [0.]*4]]).contiguous().realize()}, 1
     out = block._conv(conv, Tensor([[[1., 0., 2., 1.], [0., 3., 1., 2.]]]), Tensor([[[1., 0., 0., 2.], [0., 3., 1., 0.]]]))
     np.testing.assert_allclose((out * 5 ** 0.5).numpy(), [[[3., 0., 13., 9.], [4., 6., 5., 4.]]], rtol=1e-6)
 
@@ -487,6 +488,57 @@ class TestPairwiseTopk(unittest.TestCase):
         expected = set(np.argsort(-data[b, t])[:5].tolist())
         self.assertEqual(set(sel.numpy()[b, t].tolist()), expected)
         np.testing.assert_allclose(vals.numpy()[b, t], data[b, t][sel.numpy()[b, t]])
+
+class TestDSpark(unittest.TestCase):
+  def _cfg(self, **kw):
+    return TransformerConfig(**({"num_blocks":1, "dim":16, "hidden_dim":32, "n_heads":2, "n_kv_heads":1, "norm_eps":1e-5,
+                                 "vocab_size":16, "head_dim":8, "rope_theta":10000.0, "rope_dim":8, "v_head_dim":8, "max_context":32} | kw))
+
+  def test_spec_sample(self):
+    logits, q_dummy, jit_spec = Tensor([[[0., 10., 0., 0., 0.], [0., 0., 10., 0., 0.], [0., 0., 0., 10., 0.], [0., 0., 0., 0., 10.]]]).realize(), \
+      Tensor.full((1, 3, 5), 0.2).realize(), TinyJit(_spec_sample)
+    for toks, exp in (([[0, 1, 2, 3]], [[1, 2, 3, 4, 3]]), ([[0, 1, 0, 3]], [[1, 2, 3, 4, 1]]), ([[0, 4, 2, 3]], [[1, 2, 3, 4, 0]])):
+      np.testing.assert_array_equal(jit_spec(logits, q_dummy, Tensor(toks, dtype=dtypes.int32).realize(), Tensor([0.0]).realize()).numpy(), exp)
+    p_eq = Tensor([[[-200., -200., 50., -200., -200.]] * 4]).realize()
+    got = jit_spec(p_eq, p_eq[:, :-1].softmax(-1).realize(), Tensor([[0, 0, 0, 0]], dtype=dtypes.int32).realize(), Tensor([1.0]).realize()).numpy()
+    np.testing.assert_array_equal(got, [[2, 2, 2, 2, 0]])
+    np.testing.assert_array_equal(jit_spec(logits, q_dummy, Tensor([[0, 1, 2, 3]], dtype=dtypes.int32).realize(),
+                                           Tensor([0.0]).realize()).numpy(), [[1, 2, 3, 4, 3]])
+
+  def test_rolling_window_rollback(self):
+    ra = RelAttnConfig(length=4, extent=8, qk_clip=5.0, rel_clip=5.0, log_scale_floor=2, log_scale_alpha=0.5, conv_kernel=4)
+    rng, cfg = np.random.default_rng(7), self._cfg(dim=4, hidden_dim=4, head_dim=2, rope_dim=2, v_head_dim=2, max_context=16, rel_attn=ra)
+    w, seq = Tensor(rng.standard_normal((4, 4)).astype(np.float32)).realize(), rng.standard_normal((1, 6, 4)).astype(np.float32)
+    b_ref, b_spec = RelAttentionBlock(cfg), RelAttentionBlock(cfg)
+    for b in (b_ref, b_spec):
+      b.attn_k_conv["weight"] = w
+      b._init_state(Tensor(seq[:, :1]))
+    ref_outs = [setattr(b_ref, "start_pos", p) or b_ref._conv(b_ref.attn_k_conv, Tensor(seq[:, p:p+1])).clone().numpy() for p in range(6)]
+    for p, x in ((0, seq[:, :1]), (1, seq[:, 1:2]), (2, np.concatenate([seq[:, 2:3], rng.standard_normal((1, 3, 4)).astype(np.float32)], 1))):
+      b_spec.start_pos = p
+      b_spec._conv(b_spec.attn_k_conv, Tensor(x)).clone().realize()
+    b_spec.start_pos = 3
+    np.testing.assert_allclose(b_spec._conv(b_spec.attn_k_conv, Tensor(seq[:, 3:6])).clone().numpy(), np.concatenate(ref_outs[3:6], 1), 1e-5, 1e-5)
+
+  def test_dspark_greedy_e2e(self):
+    ra = RelAttnConfig(length=4, extent=8, qk_clip=5.0, rel_clip=5.0, log_scale_floor=2, log_scale_alpha=0.5, conv_kernel=4)
+    cfg, dcfg = self._cfg(num_blocks=2, rel_attn=ra), self._cfg(token_embd_norm=True, dflash=DFlashConfig((0, 1), 4, 8))
+    rng, m_base, m_spec, draft = np.random.default_rng(11), Transformer(cfg), Transformer(cfg), Transformer(dcfg)
+    for p1, p2 in zip(nn.state.get_parameters(m_base), nn.state.get_parameters(m_spec)):
+      w = Tensor((rng.standard_normal(p1.shape) * 0.2).astype(np.float32))
+      for p in (p1, p2): p.assign(w.cast(p.dtype)).realize()
+    for p in nn.state.get_parameters(draft): p.assign(Tensor((rng.standard_normal(p.shape) * 0.2).astype(np.float32)).cast(p.dtype)).realize()
+    t1_base = list(itertools.islice(m_base.generate([1, 2, 3], chunk_size=4, temperature=0.0), 8))
+    t2_base = list(itertools.islice(m_base.generate([1, 2, 3] + t1_base + [5], chunk_size=4, temperature=0.0), 6))
+    m_spec.warmup()
+    with patch.object(Transformer, "from_gguf", return_value=(draft, {})): m_spec.load_draft("unused", n_draft=3)
+    self.assertEqual(m_spec._cached_tokens, [])
+    t1_spec = list(itertools.islice(m_spec.generate([1, 2, 3], chunk_size=1, temperature=0.0), 8))
+    t2_spec = list(itertools.islice(m_spec.generate([1, 2, 3] + t1_spec + [5], chunk_size=4, temperature=0.0), 6))
+    self.assertEqual((t1_spec, t2_spec), (t1_base, t2_base))
+    ssm_cfg = self._cfg(dim=8, hidden_dim=16, n_heads=1, max_context=16, ssm_layers=(True,),
+                        ssm=SSMConfig(conv_kernel=2, state_size=4, group_count=1, time_step_rank=1, inner_size=4, silu_gate=True))
+    with self.assertRaises(AssertionError): Transformer(ssm_cfg).load_draft("unused")
 
 if __name__ == '__main__':
   unittest.main()
