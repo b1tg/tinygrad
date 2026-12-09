@@ -404,7 +404,7 @@ def _amd_flash_attention_smallm(o:UOp, q:UOp, cache:UOp, *, valid_kv_len:UOp, q_
   n_end_r = ((q_start + (block_m + 1) * block_m_sz).minimum(valid_kv_len) + block_n_tot - 1) // block_n_tot
   n_full_r = ((q_start + block_m * block_m_sz + 1).minimum(valid_kv_len) // block_n_tot).minimum(n_end_r)
   def swz_k(kr:UOp, kk:UOp) -> UOp: return ((kr & 7) ^ (d_blks >= 2).where((kk >> 2) & 1, zw)) if rdna4 else (kr & 7)
-  def swz_v(d_i:UOp, ch:UOp) -> UOp: return (ch ^ (d_i & 7) ^ ((d_i >> 3) & 7)) if rdna4 else (ch ^ ((d_i >> 1) & 1))
+  def swz_v(d_i:UOp, ch:UOp) -> UOp: return ch ^ (d_i & 7) ^ (((d_i >> 3) & 7) if rdna4 else ((d_i >> 2) & 2))
   k_items, v_items = block_n_tot * TD, (block_n_tot // 2) * (d_blks * 8)
 
   def store_k(rnd:UOp, dep:tuple[UOp, ...], rid:int) -> UOp:
@@ -422,17 +422,18 @@ def _amd_flash_attention_smallm(o:UOp, q:UOp, cache:UOp, *, valid_kv_len:UOp, q_
     return UOp.group(*ks).end(su)
 
   def store_v(rnd:UOp, dep:tuple[UOp, ...], rid:int) -> UOp:
-    v_lds_u32 = v_lds_raw.after(*dep).bitcast(dtypes.uint32).reshape(D, V_CH_tot, 4) if rdna4 else \
-                v_lds_raw.after(*dep).bitcast(dtypes.uint32).reshape(waves_n, D, 2, 4)
+    v_lds_u32 = v_lds_raw.after(*dep).bitcast(dtypes.uint32).reshape(D, V_CH_tot, 4)
     n_ctiles, su = d_blks * 8, UOp.range(4, rid)
     tbid = tid + su * threads
     ok, tbid_s = tbid < v_items, tbid.minimum(v_items - 1)
-    c0, pid = (tbid_s % n_ctiles) * 8, tbid_s // n_ctiles
-    if rdna4: ga, gb, ch_a, slot_a = rnd * block_n_tot + pid * 2, rnd * block_n_tot + pid * 2 + 1, (pid * 2) // 8, ((pid * 2) % 8) // 2
+    if rdna4:
+      c0, pid = (tbid_s % n_ctiles) * 8, tbid_s // n_ctiles
+      ga, gb, ch_a, slot_a = rnd * block_n_tot + pid * 2, rnd * block_n_tot + pid * 2 + 1, (pid * 2) // 8, ((pid * 2) % 8) // 2
     else:
-      w_v, p_w = pid // 8, pid % 8
-      blk4, par = p_w // 2, p_w % 2
-      ga, gb, ch_a, slot_a = rnd * block_n_tot + w_v * 16 + blk4 * 4 + par, rnd * block_n_tot + w_v * 16 + blk4 * 4 + 2 + par, par, blk4
+      n_cgrps, w_id, lw = d_blks * 2, tbid_s // 32, tbid_s % 32
+      c0, pid = ((w_id % n_cgrps) * 4 + (lw % 4)) * 8, (w_id // n_cgrps) * 8 + (lw // 4)
+      ch_a, slot_a = pid // 4, pid % 4
+      ga, gb = (g0 := rnd * block_n_tot + (ch_a // 2) * 16 + slot_a * 4 + ch_a % 2), g0 + 2
     va = _amd_load(k_u32[v_base_u32 + (kv_head * physical_n + ga.minimum(physical_n - 1)) * (d_blks * 32) + c0 // 2], 4, stream=rdna4)
     vb = _amd_load(k_u32[v_base_u32 + (kv_head * physical_n + gb.minimum(physical_n - 1)) * (d_blks * 32) + c0 // 2], 4, stream=rdna4)
     ra_b, rb_b = UOp.alloc((4,), dtypes.uint32, addrspace=AddrSpace.REG), UOp.alloc((4,), dtypes.uint32, addrspace=AddrSpace.REG)
@@ -440,8 +441,7 @@ def _amd_flash_attention_smallm(o:UOp, q:UOp, cache:UOp, *, valid_kv_len:UOp, q_
     p = UOp.range(4, rid + 50)
     ra_p, rb_p = (ga < valid_kv_len).where(ra_r[p].load(), z32), (gb < valid_kv_len).where(rb_r[p].load(), z32)
     def _vidx(m:int) -> UOp:
-      return (v_lds_u32[(c0 + p * 2 + m).valid(ok), swz_v(c0 + p * 2 + m, ch_a), slot_a] if rdna4 else
-              v_lds_u32[w_v, (c0 + p * 2 + m).valid(ok), swz_v(c0 + p * 2 + m, ch_a), slot_a])
+      return v_lds_u32[(c0 + p * 2 + m).valid(ok), swz_v(c0 + p * 2 + m, ch_a), slot_a]
     return UOp.group(_vidx(0).store(_amd_byte_perm(rb_p, ra_p, c_lo)), _vidx(1).store(_amd_byte_perm(rb_p, ra_p, c_hi))).end(p, su)
 
   k0 = store_k(zw, (q_u,), 90).barrier() if rdna4 else q_u
@@ -495,9 +495,9 @@ def _amd_flash_attention_smallm(o:UOp, q:UOp, cache:UOp, *, valid_kv_len:UOp, q_
     df = UOp.group(last_d, k_next).barrier().end(rnd)
   else:
     assert P_half_buf is not None and P_tmp_buf is not None
-    V_lds = v_lds_raw.after(v_ready).reshape(waves_n, D, 2, 8)
+    V_lds = v_lds_raw.after(v_ready).reshape(D, V_CH_tot, 8)
     p_f = _r3_unpack_p(P_half_buf.after(v_ready), P_tmp_buf, is_g0, 155, v_ready)
-    v_f = V_lds[wn, d_row, swz_v(d_row, UOp.const(0, dtypes.weakint))].cat(V_lds[wn, d_row, swz_v(d_row, UOp.const(1, dtypes.weakint))])
+    v_f = V_lds[d_row, swz_v(d_row, wn * 2)].cat(V_lds[d_row, swz_v(d_row, wn * 2 + 1)])
     df = UOp.group(v_ready, acc[td_pv].store(UOp.wmma(v_f, p_f, acc.after(v_ready)[td_pv], *WMMA_ARG)).end(td_pv)).barrier().end(rnd)
   acc_f, m_f, l_f = acc.after(df), m_i.after(df), l_i.after(df)
 
@@ -810,7 +810,7 @@ def _amd_flash_attention(o:UOp, q:UOp, cache:UOp, *, valid_kv_len:UOp, q_start:U
 
   n_end_all = ((q_start + (block_m + 1) * block_m_sz).minimum(valid_kv_len) + block_n_sz - 1) // block_n_sz
   n_full = ((q_start + block_m * block_m_sz + 1).minimum(valid_kv_len) // block_n_sz).minimum(n_end_all)
-  def swz_v_ch(d_i:UOp, ch:int|UOp) -> UOp: return ch ^ ((d_i >> 1) & (V_CH - 1))
+  def swz_v_ch(d_i:UOp, ch:int|UOp) -> UOp: return ch ^ (((d_i >> 1) ^ ((d_i >> 2) & 2)) & (V_CH - 1))
   k_items, v_items, sub_u = block_n_sz * TD, (block_n_sz // 2) * (d_blks * 8), 2
 
   def store_k(tile_idx:UOp, dep:tuple[UOp, ...], rid:int) -> UOp:
@@ -827,14 +827,15 @@ def _amd_flash_attention(o:UOp, q:UOp, cache:UOp, *, valid_kv_len:UOp, q_start:U
 
   def store_v(tile_idx:UOp, dep:tuple[UOp, ...], rid:int) -> UOp:
     v_lds_u32, z32 = v_lds_raw.after(*dep).bitcast(dtypes.uint32).reshape(D, V_CH, 4), UOp.const(0, dtypes.uint32)
-    c_lo, c_hi, n_ctiles = UOp.const(0x05040100, dtypes.uint32), UOp.const(0x07060302, dtypes.uint32), d_blks * 8
+    c_lo, c_hi, n_cgrps = UOp.const(0x05040100, dtypes.uint32), UOp.const(0x07060302, dtypes.uint32), d_blks * 2
     ti, vs = UOp.range((v_items + threads * sub_u - 1) // (threads * sub_u), rid), []
     for su in range(sub_u):
       tbid = tid + (ti * sub_u + su) * threads
       ok, tbid_s = tbid < v_items, tbid.minimum(v_items - 1)
-      c0, pid = (tbid_s % n_ctiles) * 8, tbid_s // n_ctiles
-      blk4, par = pid // 2, pid % 2
-      ga, gb, ch_a, slot_a = tile_idx * block_n_sz + blk4 * 4 + par, tile_idx * block_n_sz + blk4 * 4 + 2 + par, (blk4 // 4) * 2 + par, blk4 % 4
+      w_id, lw = tbid_s // 32, tbid_s % 32
+      c0, pid = ((w_id % n_cgrps) * 4 + (lw % 4)) * 8, (w_id // n_cgrps) * 8 + (lw // 4)
+      ch_a, slot_a = pid // 4, pid % 4
+      ga, gb = (g0 := tile_idx * block_n_sz + (ch_a // 2) * 16 + slot_a * 4 + ch_a % 2), g0 + 2
       va = _amd_load(k_u32[v_base_u32 + (kv_head * physical_n + ga.minimum(physical_n - 1)) * (d_blks * 32) + c0 // 2], 4)
       vb = _amd_load(k_u32[v_base_u32 + (kv_head * physical_n + gb.minimum(physical_n - 1)) * (d_blks * 32) + c0 // 2], 4)
       ra_b, rb_b = UOp.alloc((4,), dtypes.uint32, addrspace=AddrSpace.REG), UOp.alloc((4,), dtypes.uint32, addrspace=AddrSpace.REG)
