@@ -130,7 +130,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     llm_model._load_kernel.cache_clear()
     llm_model._get_kernel.cache_clear()
     self.assertEqual((len(all_uirs), len(list(uir_dir.glob("*.uir")))), (len(slopkernels._BUILDERS), len(all_uirs)))
-    self.assertLess(sum(len(v) for v in all_uirs.values()), 1_000_000)
+    self.assertLess(sum(len(v) for v in all_uirs.values()), 1_100_000)
     for name, uir in all_uirs.items():
       self.assertNotIn("\x1b", uir)
       self.assertIn("addrspace=TEMPLATE", uir)
@@ -222,6 +222,20 @@ class TestSlopKernelsUIR(unittest.TestCase):
   def test_flash_decode_rel(self): self._check_flash_decode_rel(250, 0, 24, 128, 4, 4, 2, 256, 1)
 
   def test_exact_flash_decode_rel_prefill(self): self._check_flash_decode_rel(504, 300, 300, 64, 3, 2, 2, 512, 16)
+
+  def test_exact_topk_indices(self):
+    dev, tgt = self._require_amd()
+    rng = np.random.default_rng(43)
+    sc_t = rng.standard_normal((5, 2048)).astype(np.float32)
+    sc_t[1, 3:7], sc_t[2, 10:20], sc_t[3, ::3] = -np.inf, 1.5, -np.inf
+    lens_t = np.array([0, 12, 500, 1500, 2048], dtype=np.int32)
+    kern = unwrap(slopkernels.get("amd_topk_indices")).specialize(rows=5, N=2048, k=32, arch=tgt[0])
+    out = UOp.alloc((5, 32), dtypes.int32, device=dev)
+    tk_got = Tensor(out.after(kern.call(out, _rt(sc_t).uop, _rt(lens_t).uop))).numpy()
+    for r, rl in enumerate(lens_t):
+      vg, fin = tk_got[r][tk_got[r] >= 0], np.flatnonzero(np.isfinite(sc_t[r, :rl]))
+      self.assertEqual((len(vg), len(set(vg.tolist()))), (min(len(fin), 32), len(vg)))
+      if len(vg): np.testing.assert_allclose(sc_t[r, vg].sum(), np.sort(sc_t[r, fin])[-len(vg):].sum(), rtol=1e-5, atol=1e-5)
 
   def test_multi_gpu_tp(self):
     if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required for 2-GPU TP")
