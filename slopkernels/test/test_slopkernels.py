@@ -223,6 +223,20 @@ class TestSlopKernelsUIR(unittest.TestCase):
 
   def test_exact_flash_decode_rel_prefill(self): self._check_flash_decode_rel(504, 300, 300, 64, 3, 2, 2, 512, 16)
 
+  def test_exact_loop_ctrl(self):
+    self._require_amd()
+    from tinygrad.llm.model import LoopConfig, LoopCtrl, TransformerConfig
+    rng = np.random.default_rng(41)
+    cfg = TransformerConfig(1, 128, 128, 4, 4, 1e-6, 32, 32, 10000.0, 32, 32, loop=LoopConfig(0, 1, 2, 16))
+    for lazy, T in ((False, 1), (True, 4), (True, 16)):
+      lc = LoopCtrl(cfg)
+      for d, sh in ((lc.down, (16, 256)), (lc.forget, (128, 16)), (lc.gain, (128, 16))):
+        w = _rt(rng.normal(0, 0.2, sh).astype(np.float32))
+        d["ffn"].weight = w.cast(dtypes.half) if lazy else w
+      msg, h = _rt(rng.normal(0, 0.5, (1, T, 4, 128)).astype(np.float32)), _rt(rng.normal(0, 0.5, (1, T, 128)).astype(np.float32))
+      with Context(SLOP=0): ref = lc(msg, h, "ffn").numpy()
+      with Context(SLOP=1): np.testing.assert_allclose(lc(msg, h, "ffn").numpy(), ref, rtol=3e-3, atol=3e-3)
+
   def test_multi_gpu_tp(self):
     if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required for 2-GPU TP")
     devs, rng = ("AMD:0", "AMD:1"), np.random.default_rng(31)
