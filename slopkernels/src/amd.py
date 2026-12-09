@@ -1296,3 +1296,48 @@ def _hc_coeffs_kernel(out:UOp, mix:UOp, flat:UOp, base:UOp, scale:UOp, count:int
   c = reg.after(reg[0].store(cv * ((it % 2).eq(0).where(colsum(cv), rowsum(cv)) + eps).reciprocal()).end(it))[0].load()
   return out[token, is_comb.where(lane + 8, lane - 16).valid(wave.eq(0) & (lane < 24))].store(is_comb.where(c, prepost)).end(lane, wave, token).sink(
     arg=KernelInfo(name="hc_coeffs", opts_to_apply=()))
+
+def _moe_topk_kernel(out_p:UOp, out_s:UOp, logits:UOp, bias:UOp, E:UOp, K:UOp, gating:UOp, has_bias:UOp, norm_topk:UOp, scale:UOp) -> UOp:
+  def lds(sh:tuple[int|UOp, ...], dt:DType=dtypes.float32) -> UOp: return UOp.alloc(sh, dt, addrspace=AddrSpace.LOCAL)
+  b, lane, n_it = UOp.range(out_p.shape[0], 0, AxisType.GLOBAL), UOp.range(32, -1, AxisType.WARP), (E + 31) // 32
+  sc_lds, rs_lds, pr_lds = lds((E,)), lds((E,)), lds((K,))
+  g1, g3 = gating.eq(1), gating.eq(3)
+  it0, it1, it2 = UOp.range(g1.where(n_it, 0), 1), UOp.range(g1.where(n_it, 0), 2), UOp.range(n_it, 3)
+  m_l = warp_reduce(((e0 := lane + it0 * 32) < E).where(logits[b, e0.minimum(E - 1)].load(), -math.inf).reduce(it0, arg=(Ops.MAX, 0)),
+                    Ops.MAX, full_wave=True)
+  s_l = warp_reduce(((e1 := lane + it1 * 32) < E).where(
+    _fast_exp2((logits[b, e1.minimum(E - 1)].load() - m_l) * LOG2E), 0.0).reduce(it1, arg=(Ops.ADD, 0)), full_wave=True)
+  e2 = lane + it2 * 32
+  ok2, es2 = e2 < E, e2.minimum(E - 1)
+  xl = logits[b, es2].load()
+  ex = _fast_exp2(g1.where(xl - m_l, gating.eq(2).where(-xl, -xl.abs())) * LOG2E)
+  sc = g1.where(ex * s_l.reciprocal(),
+         gating.eq(2).where((1.0 + ex).reciprocal(),
+           g3.where(xl, (xl.maximum(0.0) + _fast_log2(1.0 + ex) * math.log(2.0)).sqrt())))
+  rs = sc + has_bias.eq(1).where(bias[es2].load(), 0.0)
+  b0 = UOp.group(sc_lds[e2.valid(ok2)].store(sc), rs_lds[e2.valid(ok2)].store(rs)).end(it2).barrier()
+  ki, itk = UOp.range(K, 4), UOp.range(n_it, 5)
+  bv, bi = _reg((1,), -math.inf, ki), UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+  bi = bi.after(bi.after(ki)[0].store(E.cast(dtypes.int32)))
+  ek = lane + itk * 32
+  okk, i32k = ek < E, ek.cast(dtypes.int32)
+  rv = okk.where(rs_lds.after(b0, ki)[ek.minimum(E - 1)].load(), -math.inf)
+  cv, ci = bv.after(itk)[0].load(), bi.after(itk)[0].load()
+  tk = (rv > cv) | (rv.eq(cv) & (i32k < ci))
+  upd = UOp.group(bv[0].store(tk.where(rv, cv)), bi[0].store(tk.where(i32k, ci))).end(itk)
+  wv, wi = bv.after(upd)[0].load(), bi.after(upd)[0].load()
+  for m in (16, 8, 4, 2, 1):
+    ov, oi = _lane_xor(wv, m), _lane_xor(wi, m)
+    tm = (ov > wv) | (ov.eq(wv) & (oi < wi))
+    wv, wi = tm.where(ov, wv), tm.where(oi, wi)
+  best_i, l0 = wi.cast(dtypes.weakint), lane.eq(0)
+  sel_done = UOp.group(rs_lds.after(upd)[best_i.valid(l0)].store(-math.inf),
+                       out_s[b, (K - 1 - ki).valid(l0)].store(wi),
+                       pr_lds[(K - 1 - ki).valid(l0)].store(sc_lds.after(b0)[best_i].load())).barrier().end(ki)
+  ok_k, kl = lane < K, lane.minimum(K - 1)
+  pk = ok_k.where(pr_lds.after(sel_done)[kl].load(), -math.inf)
+  mp = warp_reduce(pk, Ops.MAX)
+  p_num = ok_k.where(g3.where(_fast_exp2((pk - mp) * LOG2E), pk), 0.0)
+  p_fin = (g3 | norm_topk.eq(1)).where(p_num * warp_reduce(p_num, Ops.ADD).reciprocal(), p_num) * scale
+  return UOp.group(sel_done, out_p[b, lane.valid(ok_k)].store(p_fin)).end(lane, b).sink(
+    arg=KernelInfo(name="moe_topk", opts_to_apply=()))

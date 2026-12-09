@@ -323,6 +323,11 @@ def _b_gd() -> UOp:
           _p(6, (ba, hd, vt * 4, K), "f32"))
   return _amd._gated_delta_prefill_kernel(*args, k_blks=kb, alpha_k=ak, start_pos=sp, arch=arch)
 
+def _b_moe_topk() -> UOp:
+  tok, E, K = _t("tokens"), _t("E", 1, 512), _t("K", 1, 16)
+  g, hb, nt, sc = _t("gating", 1, 4), _t("has_bias", 0, 1), _t("norm_topk", 0, 1), _t("scale", 0.0, 100.0, dtypes.float32)
+  return _amd._moe_topk_kernel(_p(0, (tok, K), "f32"), _p(1, (tok, K), "i32"), _p(2, (tok, E), "f32"), _p(3, (E,), "f32"), E, K, g, hb, nt, sc)
+
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
   "amd_gemv_quant_f32": _b_qgemv,
@@ -331,6 +336,7 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "rdna4_flash_attn": functools.partial(_b_fa, True), "rdna3_flash_attn": functools.partial(_b_fa, False),
   "amd_hc_coeffs": _b_hc,
   "amd_gated_delta": _b_gd,
+  "amd_moe_topk": _b_moe_topk,
 }
 
 def _emit(name:str, fn:Callable[[], UOp]) -> tuple[pathlib.Path, str]:

@@ -223,6 +223,28 @@ class TestSlopKernelsUIR(unittest.TestCase):
 
   def test_exact_flash_decode_rel_prefill(self): self._check_flash_decode_rel(504, 300, 300, 64, 3, 2, 2, 512, 16)
 
+  def test_exact_moe_topk(self):
+    dev, _ = self._require_amd()
+    from tinygrad.llm.model import ExpertGating, _run_kernel, pairwise_topk
+    rng = np.random.default_rng(43)
+    for gating, hb, nt in ((ExpertGating.SOFTMAX, 0, 1), (ExpertGating.SIGMOID, 1, 1),
+                           (ExpertGating.SOFTMAX_WEIGHT, 0, 0), (ExpertGating.SQRT_SOFTPLUS, 1, 1)):
+      x_np, b_np = rng.normal(0, 2.0, (1, 2, 128)).astype(np.float32), rng.normal(0, 0.3, (128,)).astype(np.float32)
+      x, b = _rt(x_np), _rt(b_np)
+      sc = (x.softmax(-1) if gating == ExpertGating.SOFTMAX else x.sigmoid() if gating == ExpertGating.SIGMOID else
+            x if gating == ExpertGating.SOFTMAX_WEIGHT else x.softplus().sqrt())
+      _, sel_r = pairwise_topk(sc + b if hb else sc, 8)
+      pr_r = sc.gather(-1, sel_r)
+      if gating == ExpertGating.SOFTMAX_WEIGHT: pr_r = pr_r.softmax(-1)
+      if nt: pr_r = pr_r / pr_r.sum(-1, keepdim=True)
+      pr_r = (pr_r * 1.5).numpy()[0]
+      sel_u = UOp.alloc((2, 8), dtypes.int32, device=dev)
+      out = _run_kernel("amd_moe_topk", (2, 8), dev, sel_u, x.reshape(2, 128), b if hb else UOp.const(0),
+                        tokens=2, E=128, K=8, gating=int(gating), has_bias=hb, norm_topk=nt, scale=1.5)
+      assert out is not None
+      np.testing.assert_array_equal(Tensor(sel_u.after(out.uop)).numpy(), sel_r.numpy()[0])
+      np.testing.assert_allclose(out.numpy(), pr_r, rtol=2e-3, atol=2e-3)
+
   def test_multi_gpu_tp(self):
     if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required for 2-GPU TP")
     devs, rng = ("AMD:0", "AMD:1"), np.random.default_rng(31)
