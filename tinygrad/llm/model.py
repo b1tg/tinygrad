@@ -111,14 +111,14 @@ class Linear(nn.Linear):
     if self.groups == 1 and tokens % 16 == 0 and local_out % 16 == 0:
       arch = "cdna" if target[0] == 9 else "rdna4" if target[0] == 12 else "rdna3"
       out_shape = _shard_shape((splits * tokens, out_f), out_axis, ndev)
-      x_f16 = x_in.half().contiguous().reshape(out_shape[0], in_f) if x_axis is None else x_in.half().contiguous()
+      x_f16 = x_in.half().reshape(out_shape[0], in_f).contiguous() if x_axis is None else x_in.half().contiguous()
       mt = 8 if out_shape[0] % 128 == 0 and out_shape[0] >= 256 else 4 if out_shape[0] % 64 == 0 else 2 if out_shape[0] % 32 == 0 else 1
       out = _run_kernel(f"{arch}_gemm_f16", out_shape, dev, self.packed, x_f16, _iq_lut(self.ggml_type, dev),
                         axis=out_axis, qtype=self.ggml_type, m_blks=out_shape[0] // (mt * 16), m_tiles=mt, out_features=local_out, in_features=in_f,
                         raw_bytes=raw_bytes)
     else:
       x_tokens = int(prod(x_shard[:-1]))
-      x_flat = x_in.float().contiguous().reshape(x_tokens, in_f) if x_in.uop.axis is None else x_in.float().contiguous()
+      x_flat = x_in.float().reshape(x_tokens, in_f).contiguous() if x_in.uop.axis is None else x_in.float().contiguous()
       out = _run_kernel("amd_gemv_quant_f32", _shard_shape((splits * tokens, out_f), out_axis, ndev), dev, self.packed, x_flat,
                         (lut := _iq_lut(self.ggml_type, dev)).bitcast(dtypes.int32), lut, axis=out_axis, qtype=self.ggml_type,
                         tokens=x_tokens, x_rows=x_tokens, out_features=local_out, in_features=in_f, raw_bytes=raw_bytes,
@@ -137,7 +137,7 @@ class Linear(nn.Linear):
                   and wu.src[0].dtype in (dtypes.bfloat16, dtypes.float)
                   and (self.in_features >= 1024 or self.out_features >= 1024))): w = Tensor(wu.src[0])
     if w.uop.op is Ops.CAST or w.uop.contiguous_view() is None: return None
-    w, xi = w.contiguous(), _unview_float(x).contiguous()
+    w, xi = w.contiguous(), _unview_float(x)
     ok, tokens = (dtypes.float16, dtypes.bfloat16, dtypes.float32), int(prod(x.shape[:-1]))
     if w.uop.axis is not None or xi.uop.axis is not None or w.dtype not in ok or xi.dtype not in ok or tokens >= 16: return None
     if self.bias is not None and (self.bias.uop.axis is not None or self.bias.dtype not in ok): return None
@@ -188,7 +188,7 @@ class ExpertWeights:
     ndev, splits = int(self.weight.shape[0]) // int(self.weight.uop.shard_shape[0]), self.in_features // local_in
     if (w_axis == 2) != (splits > 1) or x_slots not in (1, slots): return None
     x_rows, raw_bytes = B * Tm * x_slots, int(prod(int(d) for d in self.packed.uop.max_shard_shape))
-    x_flat = x_p.float().contiguous().reshape(x_rows, local_in) if x_p.uop.axis is None else x_p.float().contiguous()
+    x_flat = x_p.float().reshape(x_rows, local_in).contiguous() if x_p.uop.axis is None else x_p.float().contiguous()
     out_axis = 0 if w_axis == 2 else w_axis
     out_shape = _shard_shape((splits * ndev * B * Tm * slots, global_out), out_axis,
                              ndev if w_axis == 0 else splits if w_axis == 2 else (global_out // local_out))
@@ -210,7 +210,7 @@ class ExpertWeights:
         if self.ggml_type is None: self.use_custom_quant = False
       out = (self._custom_moe(sel, x, target) if target is not None and self.ggml_type in _QUANT_TYPES
              and not (self.weight.uop.axis == 0 and hasattr(self, 'bias')) else None)
-      ret = out if out is not None else (x.unsqueeze(-2) @ self.weight[sel].transpose(-1, -2)).contiguous().squeeze(-2)
+      ret = out if out is not None else (x.contiguous().unsqueeze(-2) @ self.weight[sel].transpose(-1, -2)).contiguous().squeeze(-2)
     if self.scale is not None: ret = ret * self.scale[sel].unsqueeze(-1)
     return ret if not hasattr(self, 'bias') else ret + self.bias[sel]
 
@@ -707,12 +707,12 @@ class FFNBlock:
         if normalize_topk: probs = probs / probs.sum(axis=-1, keepdim=True)
         probs = probs * self.config.routed_scaling_factor
       gate, up = self.ffn_gate_up_exps(sel, h).chunk(2, -1) if self.config.expert_gate_up else (self.ffn_gate_exps(sel, h), self.ffn_up_exps(sel, h))
-      x_down = self.ffn_down_exps(sel, gated_activation(gate, up, self.config).contiguous())  # ([ndev,] B, T, k, D)
+      x_down = self.ffn_down_exps(sel, gated_activation(gate, up, self.config))  # ([ndev,] B, T, k, D)
       out = (x_down * probs.unsqueeze(-1)).sum(axis=-2)  # ([ndev,] B, T, D)
       if out.ndim == x.ndim + 1: out = out.sum(0)
       if self.config.expert_latent_dim: out = self.ffn_routed_up(self.ffn_routed_norm(out))
       if hasattr(self, 'ffn_gate_shexp'):
-        shexp = self.ffn_down_shexp(gated_activation(self.ffn_gate_shexp(x), self.ffn_up_shexp(x), self.config).contiguous())
+        shexp = self.ffn_down_shexp(gated_activation(self.ffn_gate_shexp(x), self.ffn_up_shexp(x), self.config))
         if hasattr(self, 'ffn_gate_inp_shexp'): shexp = shexp * (x * self.ffn_gate_inp_shexp["weight"]).sum(axis=-1, keepdim=True).sigmoid()
         out = out + shexp
       return out
