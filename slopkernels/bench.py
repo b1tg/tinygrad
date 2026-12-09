@@ -619,7 +619,8 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
 
   def _add_dense(w_dt:DType, m:int, n:int, k:int) -> None:
     vc = 4 if k % 128 == 0 else 1
-    kw: dict[str, int | float] = dict(tokens=m, out_features=n, in_blks=k // (32 * vc), val_chunk=vc, arch=target[0])
+    kw: dict[str, int | float] = dict(tokens=m, out_features=n, in_blks=k // (32 * vc), val_chunk=vc, arch=target[0],
+                                      **({"round_w": 0} if w_dt != dtypes.float16 else {}))
     spec = KernelSpec(f"amd_gemv_{w_dt.name}_f32", (m, n), (((n, k), w_dt), ((m, k), dtypes.float32)), tuple(sorted(kw.items())))
     def _setup() -> tuple[tuple[Tensor | UOp, ...], VerifyFn]:
       w, x = ws.nonuniform((n, k), w_dt, scale=0.25, freq=0.019, phase=0.3), ws.nonuniform((m, k), dtypes.float32, scale=0.5, freq=0.023, phase=0.3)
