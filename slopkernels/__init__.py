@@ -323,6 +323,11 @@ def _b_gd() -> UOp:
           _p(6, (ba, hd, vt * 4, K), "f32"))
   return _amd._gated_delta_prefill_kernel(*args, k_blks=kb, alpha_k=ak, start_pos=sp, arch=arch)
 
+def _b_rmsnorm() -> UOp:
+  tok, D, xs = _t("tokens"), _t("D", 4), _t("x_stride", 1, 64)
+  return _amd._rmsnorm_kernel(_p(0, (tok, D), "f32"), _p(1, (tok * xs, D), "f32"), _p(2, (D,), "f32"),
+                              D, _t("eps", 0.0, 1.0, dtypes.float32), _t("round_w", 0, 1), xs, _t("x_off", 0, 63))
+
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
   "amd_gemv_quant_f32": _b_qgemv,
@@ -331,6 +336,7 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "rdna4_flash_attn": functools.partial(_b_fa, True), "rdna3_flash_attn": functools.partial(_b_fa, False),
   "amd_hc_coeffs": _b_hc,
   "amd_gated_delta": _b_gd,
+  "amd_rmsnorm": _b_rmsnorm,
 }
 
 def _emit(name:str, fn:Callable[[], UOp]) -> tuple[pathlib.Path, str]:

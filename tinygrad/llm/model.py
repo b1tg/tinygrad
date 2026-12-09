@@ -551,6 +551,19 @@ class HyperConnection:
     out, aux = sublayer(weighted_sum(xs, own if pre is None else pre))
     return out.unsqueeze(2) * post.unsqueeze(-1) + (comb.transpose(-1, -2) @ xs), aux, None if pre is None else own
 
+class RMSNorm(nn.RMSNorm):
+  def __call__(self, x:Tensor, idx:int|None=None) -> Tensor:
+    if (self.weight is not None and _amd_target(x.device) and x.dtype == dtypes.float and x.uop.axis is None and (u:=self.weight.uop).axis is None
+        and isinstance(D := x.shape[-1], int) and D >= 256 and D % 4 == 0 and (idx is None or (isinstance(x.shape[-2], int) and x.shape[-2] <= 64))):
+      rw = int(u.op is Ops.CAST and u.dtype == dtypes.half and u.src[0].dtype == dtypes.float and u.src[0].contiguous_view() is not None)
+      if rw or self.weight.dtype == dtypes.float:
+        (xs, xo), xp = (int(x.shape[-2]), idx) if idx is not None else (1, 0), x.pad_to(x.max_shape).reshape(-1, D)
+        if (out := _run_kernel("amd_rmsnorm", (tok := int(xp.shape[0]) // xs, D), x.device, xp.contiguous(), (Tensor(u.src[0]) if rw else
+            self.weight).contiguous(), tokens=tok, D=D, eps=float(self.eps), round_w=rw, x_stride=xs, x_off=xo)) is not None:
+          return out.reshape(*(x.max_shape[:-2]+(D,) if idx is not None else x.max_shape)).shrink_to(
+            *(x.shape[:-2]+(D,) if idx is not None else x.shape))
+    return super().__call__(x if idx is None else x[..., idx, :])
+
 class GroupedRMSNorm:  # x: (B, T, count, dim), w: (count*dim,)
   def __init__(self, count:int, dim:int, eps:float): self.weight, self.eps = Tensor.zeros(count*dim), eps
   def __call__(self, x:Tensor) -> Tensor: return x.rmsnorm(eps=self.eps) * self.weight.reshape(x.shape[-2:])
@@ -591,8 +604,8 @@ class FFNBlock:
     self.config = config
 
     # --- RMSNorms --------------------------------------------------------
-    self.attn_norm: Callable[[Tensor], Tensor] = nn.RMSNorm(config.dim, config.norm_eps)
-    self.ffn_norm:  Callable[[Tensor], Tensor] = nn.RMSNorm(config.dim, config.norm_eps)
+    self.attn_norm: Callable[[Tensor], Tensor] = RMSNorm(config.dim, config.norm_eps)
+    self.ffn_norm:  Callable[[Tensor], Tensor] = RMSNorm(config.dim, config.norm_eps)
     if config.hc is not None:
       hc = GatedResidual if config.hc.low_rank else HyperConnection
       self.hc_attn, self.hc_ffn = hc(config), hc(config)
@@ -620,7 +633,7 @@ class FFNBlock:
         if config.shared_expert_gate: self.ffn_gate_inp_shexp = {"weight": Tensor.zeros(config.dim)}
       if config.expert_latent_dim:
         self.ffn_routed_down, self.ffn_routed_up = Linear(config.dim, expert_dim, bias=False), Linear(expert_dim, config.dim, bias=False)
-        self.ffn_routed_norm = nn.RMSNorm(expert_dim, config.norm_eps)
+        self.ffn_routed_norm = RMSNorm(expert_dim, config.norm_eps)
     else:
       self.ffn_gate    = Linear(config.dim, config.hidden_dim, bias=False)
       self.ffn_up      = Linear(config.dim, config.hidden_dim, bias=False)
@@ -709,7 +722,7 @@ class TransformerBlock(FFNBlock):
     self.attn_k      = Linear(config.dim, kv_proj_out, bias=config.qkv_bias)
     self.attn_v      = Linear(config.dim, kv_proj_out, bias=config.qkv_bias)
     self.attn_output = Linear(config.head_dim * config.n_heads, config.dim, bias=config.attn_output_bias)
-    if config.qk_norm: self.attn_q_norm, self.attn_k_norm = nn.RMSNorm(config.qk_norm, config.norm_eps), nn.RMSNorm(config.qk_norm, config.norm_eps)
+    if config.qk_norm: self.attn_q_norm, self.attn_k_norm = RMSNorm(config.qk_norm, config.norm_eps), RMSNorm(config.qk_norm, config.norm_eps)
     if config.attn_sinks: self.attn_sinks = {"weight": Tensor.zeros(config.n_heads)}
     self.indexer = Indexer(config) if config.indexer else None
 
@@ -782,7 +795,7 @@ class TransformerBlock(FFNBlock):
 class DFlashBlock(TransformerBlock):
   def __init__(self, config:TransformerConfig, n_targets:int):
     super().__init__(replace(config, causal=False))
-    self.ctx_norm, self.attn_k_ctx_norm = nn.RMSNorm(config.dim, config.norm_eps), nn.RMSNorm(config.head_dim, config.norm_eps)
+    self.ctx_norm, self.attn_k_ctx_norm = RMSNorm(config.dim, config.norm_eps), RMSNorm(config.head_dim, config.norm_eps)
     self.attn_k_ctx, self.attn_v_ctx = (Linear(config.dim, config.n_kv_heads*config.head_dim, bias=False) for _ in range(2))
     self.ctx_mix = {"weight": Tensor.zeros(n_targets)}
 
@@ -801,8 +814,8 @@ class DFlash:
     self.config, self.dflash, cfg = config, dflash, dflash.config
     D, V, R, swa, n_tgt = cfg.dim, config.vocab_size, dflash.markov_rank, cfg.sliding_window_layers, len(dflash.target_layers)
     self.blk = [DFlashBlock(replace(cfg, sliding_window=cfg.sliding_window if not swa or swa[i] else 0), n_tgt) for i in range(cfg.num_blocks)]
-    self.token_embd_norm, self.output_norm = nn.RMSNorm(D, cfg.norm_eps), nn.RMSNorm(D, cfg.norm_eps)
-    self.markov_ctx_norm, self.markov_ctx_mix = nn.RMSNorm(D, cfg.norm_eps), {"weight": Tensor.zeros(n_tgt)}
+    self.token_embd_norm, self.output_norm = RMSNorm(D, cfg.norm_eps), RMSNorm(D, cfg.norm_eps)
+    self.markov_ctx_norm, self.markov_ctx_mix = RMSNorm(D, cfg.norm_eps), {"weight": Tensor.zeros(n_tgt)}
     self.mask_embd, self.markov_w1, self.markov_w2 = {"weight": Tensor.zeros(dflash.block_size-1, D)}, nn.Embedding(V, R), Linear(R, V)
     self.joint_proj = Linear(2*R + 2*D, 3*R)
 
@@ -838,7 +851,7 @@ class RelAttentionBlock(TransformerBlock):
     self.attn_k_conv, self.attn_v_conv = ({"weight": Tensor.zeros(Hkv*hd, ra.conv_kernel)} for _ in range(2))
     self.attn_post_conv, self.ffn_post_conv = ({"weight": Tensor.zeros(D, ra.conv_kernel)} for _ in range(2))
     if not config.sliding_window:
-      self.attn_q_inp_norm, self.attn_k_inp_norm, self.attn_v_inp_norm, self.attn_norm = *(nn.RMSNorm(D, config.norm_eps) for _ in "qkv"), lambda x: x
+      self.attn_q_inp_norm, self.attn_k_inp_norm, self.attn_v_inp_norm, self.attn_norm = *(RMSNorm(D, config.norm_eps) for _ in "qkv"), lambda x: x
       self.attn_k_conv_proj, self.attn_v_conv_proj = (Linear(D, Hkv*ra.conv_kernel, bias=False) for _ in range(2))
       if config.attn_res_block_size: self.attn_res_score = AttentionResidual(config, config.attn_res_new_block, 3)
 
@@ -862,8 +875,9 @@ class RelAttentionBlock(TransformerBlock):
     (B, T), cfg, ra, H, window = x.shape[:2], self.config, unwrap(self.config.rel_attn), self.config.n_heads, self.config.sliding_window
     self.start_pos, pos = start_pos[0], Tensor(start_pos[0]) + Tensor.arange(T)
     log_scale = 1 if window else (1 + ra.log_scale_alpha * ((pos + 1).float() / ra.log_scale_floor).maximum(1).log()).reshape(1, T, 1, 1)
-    xq, xk, xv = (x, x, x) if x.ndim == 3 else (x[:, :, 0], x[:, :, 1], x[:, :, 2])
-    if not window: xq, xk, xv = self.attn_q_inp_norm(xq), self.attn_k_inp_norm(xk), self.attn_v_inp_norm(xv)
+    xq, xk, xv = (((x, x, x) if x.ndim == 3 else (x[:, :, 0], x[:, :, 1], x[:, :, 2])) if window else
+                  (self.attn_q_inp_norm(x, None if x.ndim == 3 else 0), self.attn_k_inp_norm(x, None if x.ndim == 3 else 1),
+                   self.attn_v_inp_norm(x, None if x.ndim == 3 else 2)))
     q = self.attn_q(xq).reshape(B, T, H, -1).float() * self.attn_q_clip["weight"]
     k = self._conv(self.attn_k_conv, self.attn_k(xk), None if window else self.attn_k_conv_proj(xk)).reshape(B, T, cfg.n_kv_heads, -1)
     v = self._conv(self.attn_v_conv, self.attn_v(xv), None if window else self.attn_v_conv_proj(xv)).reshape(B, T, cfg.n_kv_heads, -1)
@@ -941,8 +955,8 @@ class Indexer:
     if compressor is not None: self.compressor = compressor
     elif not config.compress_ratios:
       self.attn_k = Linear(config.dim, idx.head_dim, bias=False)
-      self.k_norm = (nn.RMSNorm if idx.msa or idx.qsa else nn.LayerNorm)(idx.head_dim, eps=idx.norm_eps)
-    if idx.msa or idx.qsa: self.q_norm = nn.RMSNorm(idx.head_dim, eps=idx.norm_eps)
+      self.k_norm = (RMSNorm if idx.msa or idx.qsa else nn.LayerNorm)(idx.head_dim, eps=idx.norm_eps)
+    if idx.msa or idx.qsa: self.q_norm = RMSNorm(idx.head_dim, eps=idx.norm_eps)
     else: self.proj = Linear(config.dim, idx.n_heads, bias=False)
     if idx.kpool > 1 and not (idx.msa or idx.qsa or config.compress_ratios):
       self.compressor_gate, self.compressor_ape = Linear(config.dim, idx.head_dim, bias=False), {"weight": Tensor.zeros(idx.kpool, idx.head_dim)}
@@ -1001,7 +1015,7 @@ class Indexer:
 class Compressor:
   def __init__(self, config:TransformerConfig, ratio:int, dim:int, stride:int|None=None):
     self.ratio, self.span, self.dim, self.max_context, self.stride = ratio, 1 + (ratio == 4), dim, config.max_context, stride or ratio
-    self.kv, self.norm = Linear(config.dim, dim * self.span, bias=False), nn.RMSNorm(dim, config.norm_eps)
+    self.kv, self.norm = Linear(config.dim, dim * self.span, bias=False), RMSNorm(dim, config.norm_eps)
     if ratio > 1: self.gate = Linear(config.dim, dim * self.span, bias=False)
     if not config.kv_source_layers: self.ape = {"weight": Tensor.zeros(ratio, dim * self.span)}
 
@@ -1037,12 +1051,12 @@ class MLATransformerBlock(FFNBlock):
     qk_nope_head_dim = config.head_dim - config.rope_dim
     if config.q_lora_rank > 0:
       self.attn_q_a = Linear(config.dim, config.q_lora_rank, bias=False)
-      self.attn_q_a_norm = nn.RMSNorm(config.q_lora_rank, config.norm_eps)
+      self.attn_q_a_norm = RMSNorm(config.q_lora_rank, config.norm_eps)
       self.attn_q_b = Linear(config.q_lora_rank, config.n_heads * config.head_dim, bias=False)
     else:
       self.attn_q = Linear(config.dim, config.n_heads * config.head_dim, bias=False)
     self.attn_kv_a_mqa = Linear(config.dim, config.kv_lora_rank + config.rope_dim, bias=False)
-    self.attn_kv_a_norm = nn.RMSNorm(config.kv_lora_rank, config.norm_eps)
+    self.attn_kv_a_norm = RMSNorm(config.kv_lora_rank, config.norm_eps)
     self.attn_k_b = {"weight": Tensor.zeros(config.n_heads, config.kv_lora_rank, qk_nope_head_dim)}
     self.attn_v_b = {"weight": Tensor.zeros(config.n_heads, config.v_head_dim, config.kv_lora_rank)}
     self.attn_output = Linear(config.n_heads * config.v_head_dim, config.dim, bias=False)
@@ -1102,9 +1116,9 @@ class CompressedAttentionBlock(FFNBlock):
   def __init__(self, config:TransformerConfig, ratio:int, kv_source:CompressedAttentionBlock|None=None):
     super().__init__(config)
     self.ratio, self.attn_sinks, self.kv_source = ratio, {"weight": Tensor.zeros(config.n_heads)}, kv_source
-    self.attn_q_a, self.attn_q_a_norm = Linear(config.dim, config.q_lora_rank, bias=False), nn.RMSNorm(config.q_lora_rank, config.norm_eps)
+    self.attn_q_a, self.attn_q_a_norm = Linear(config.dim, config.q_lora_rank, bias=False), RMSNorm(config.q_lora_rank, config.norm_eps)
     self.attn_q_b = Linear(config.q_lora_rank, config.n_heads * config.head_dim, bias=False)
-    self.attn_kv, self.attn_kv_a_norm = Linear(config.dim, config.head_dim, bias=False), nn.RMSNorm(config.head_dim, config.norm_eps)
+    self.attn_kv, self.attn_kv_a_norm = Linear(config.dim, config.head_dim, bias=False), RMSNorm(config.head_dim, config.norm_eps)
     self.attn_output_a = Linear(config.n_heads*config.head_dim//config.o_groups, config.o_groups*config.o_lora_rank, False, groups=config.o_groups)
     self.attn_output_b = Linear(config.o_groups * config.o_lora_rank, config.dim, bias=False)
     # v4.0: CSA (ratio 4) or HCA (ratio 128); v4.1: CSA (ratio 1 or 2), only kv sources own a compressor
@@ -1183,7 +1197,7 @@ class GatedDeltaNetBlock(FFNBlock):
       else: self.ssm_beta, self.ssm_alpha = Linear(config.dim, self.num_v_heads, bias=False), Linear(config.dim, self.num_v_heads, bias=False)
     self.ssm_dt = {"bias": Tensor.zeros(ssm.inner_size if ssm.kda else self.num_v_heads)}
     self.ssm_a = Tensor.zeros(self.num_v_heads, 1) if ssm.kda else Tensor.zeros(self.num_v_heads)
-    self.ssm_norm, self.ssm_out = nn.RMSNorm(self.head_v_dim, config.norm_eps), Linear(ssm.inner_size, config.dim, bias=False)
+    self.ssm_norm, self.ssm_out = RMSNorm(self.head_v_dim, config.norm_eps), Linear(ssm.inner_size, config.dim, bias=False)
 
   def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None) -> Tensor:
     B, T, _ = x.shape
@@ -1293,8 +1307,8 @@ class Transformer:
         if i in config.kv_source_layers: last_kv_source = blk
       else: self.blk.append(GatedDeltaNetBlock(c, config.ssm) if config.ssm and config.ssm_layers[i] else block_cls(c))
     self.token_embd  = nn.Embedding(config.padded_vocab_size or config.vocab_size, config.dim)
-    if config.token_embd_norm: self.token_embd_norm = nn.RMSNorm(config.dim, config.norm_eps)
-    self.output_norm: Callable[[Tensor], Tensor] = nn.RMSNorm(config.dim, config.norm_eps)
+    if config.token_embd_norm: self.token_embd_norm = RMSNorm(config.dim, config.norm_eps)
+    self.output_norm: Callable[[Tensor], Tensor] = RMSNorm(config.dim, config.norm_eps)
     if config.hc and config.hc.head: self.output_hc = HyperConnection(config, head=True)
     if config.hc and config.hc.low_rank: self.output_hc, self.output_norm = GatedResidual(config, inject=False), lambda x: x
     if config.attn_res_block_size: self.output_res_score = AttentionResidual(config)
