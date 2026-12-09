@@ -249,6 +249,25 @@ class TestSlopKernelsUIR(unittest.TestCase):
       if V > 100: x[1, 42] = x[1, V - 7] = 100.0
       got = _run_kernel("amd_argmax", (2, 1), dev, _rt(x), dtype=dtypes.int32, batch=2, vocab=V)
       assert got is not None and np.array_equal(got.numpy(), x.argmax(-1, keepdims=True))
+  def test_exact_ring_conv(self):
+    self._require_amd()
+    from tinygrad.llm.model import RelAttentionBlock, RelAttnConfig, TransformerConfig
+    rng = np.random.default_rng(39)
+    cfg = TransformerConfig(1, 128, 128, 4, 2, 1e-6, 32, 32, 10000.0, 32, 32, rel_attn=RelAttnConfig(8, 16, 1.0, 1.0, 1, 0.0, 4))
+    for use_taps in (False, True):
+      b0, b1 = RelAttentionBlock(cfg), RelAttentionBlock(cfg)
+      w = _rt(rng.normal(0, 0.3, (64, 4)).astype(np.float32)).cast(dtypes.float16)
+      for blk in (b0, b1):
+        blk.attn_k_conv["weight"] = w
+        blk.conv_states = {w: Tensor.zeros(1, 8, 64).clone().realize()}
+      for pos, T in ((0, 3), (3, 1), (4, 1), (5, 1), (6, 1), (7, 1)):
+        x = _rt(rng.normal(0, 0.5, (1, T, 64)).astype(np.float32))
+        taps = _rt(rng.normal(0, 0.2, (1, T, 8)).astype(np.float32)) if use_taps else None
+        b0.start_pos, b1.start_pos = pos, pos
+        with Context(SLOP=0): ref = b0._conv(b0.attn_k_conv, x, taps).numpy()
+        with Context(SLOP=1): got = b1._conv(b1.attn_k_conv, x, taps).numpy()
+        np.testing.assert_allclose(got, ref, rtol=2e-3, atol=2e-3)
+      np.testing.assert_allclose(b1.conv_states[w].numpy(), b0.conv_states[w].numpy(), rtol=1e-5, atol=1e-5)
 
   def test_multi_gpu_tp(self):
     if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required for 2-GPU TP")

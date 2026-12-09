@@ -857,10 +857,18 @@ class RelAttentionBlock(TransformerBlock):
 
   def _conv(self, conv:dict[str, Tensor], x:Tensor, taps:Tensor|None=None) -> Tensor:
     (B, T, C), T_pad, H, w = x.shape, x.max_shape[1], self.config.n_kv_heads, conv["weight"]
-    if taps is not None: w = w + taps.pad_to((B, T_pad, taps.shape[-1])).reshape(B, T_pad, H, -1).flip(-1).repeat_interleave(int(C)//H, dim=2)
-    state, hist, pos = self.conv_states[conv["weight"]], w.max_shape[-1]-1, self.start_pos
-    R = int(state.shape[1])
+    state, hist, pos = self.conv_states[w], w.max_shape[-1]-1, self.start_pos
+    R, K = int(state.shape[1]), int(w.shape[-1])
     assert T_pad <= R - hist, f"conv ring buffer too small for T_pad={T_pad}, capacity={R - hist}"
+    if (_amd_target(x.device) is not None and isinstance(B, int) and B <= 64 and T == 1 and R <= 512 and K <= 16
+        and state.dtype == dtypes.float32 and x.uop.axis is None and state.uop.axis is None and (wu := w.uop).axis is None
+        and (taps is None or taps.uop.axis is None)):
+      rw = int(wu.op is Ops.CAST and wu.dtype == dtypes.half and wu.src[0].dtype == dtypes.float and wu.src[0].contiguous_view() is not None)
+      tp = UOp.const(0) if taps is None else taps.float().reshape(B, 1, H, K).contiguous()
+      if (out := _run_kernel("amd_ring_conv", (B, 1, int(C)), x.device, x.float().contiguous(), state,
+                             (Tensor(wu.src[0]) if rw else w.float()).contiguous(), tp, pos if isinstance(pos, UOp) else UOp.const(int(pos)),
+                             B=B, R=R, C=int(C), K=K, H=H, has_taps=int(taps is not None), round_w=rw)) is not None: return out
+    if taps is not None: w = w + taps.pad_to((B, T_pad, taps.shape[-1])).reshape(B, T_pad, H, -1).flip(-1).repeat_interleave(int(C)//H, dim=2)
     p, xc = pos % R, x.cast(state.dtype).pad_to((B, R, C))
     in_range = ((Tensor.arange(R) - Tensor(pos)) % R < Tensor(T)).reshape(1, R, 1)
     ring = Tensor(state.uop.after(state.uop.store(in_range.where(xc.cat(xc, dim=1)[:, R-p:2*R-p], state).uop)))

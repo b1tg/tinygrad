@@ -1339,3 +1339,16 @@ def _argmax_kernel(out:UOp, x:UOp, vocab:UOp, nt:int=512) -> UOp:
   done = UOp.group(bv2[0].store(tk.where(lv, cv2)), bi2[0].store(tk.where(li, ci2))).end(k)
   return out[b.valid(tid.eq(0)), UOp.const(0, dtypes.weakint)].store(bi2.after(done)[0].load()).end(tid, b).sink(
     arg=KernelInfo(name="argmax", opts_to_apply=()))
+def _ring_conv_kernel(out:UOp, x:UOp, state:UOp, w:UOp, taps:UOp, start_pos:UOp, R:UOp, C:UOp, K:UOp, H:UOp, has_taps:UOp, round_w:UOp) -> UOp:
+  pos, nt = _unbind(start_pos), 64
+  b, wg, tid = UOp.range(out.shape[0], 0, AxisType.GLOBAL), UOp.range((C + nt - 1) // nt, 1, AxisType.GLOBAL), UOp.range(nt, 2, AxisType.LOCAL)
+  ok, c, gc = (c0 := wg * nt + tid) < C, c0.minimum(C - 1), C // H
+  xv = x[b, 0, c].load()
+  st_r, k = state.after(state[b, (pos % R).valid(ok), c].store(xv)), UOp.range(K, 3)
+  s = pos - (K - 1) + k
+  sv = (s >= 0).where(k.eq(K - 1).where(xv, st_r[b, s.maximum(0) % R, c].load()), 0.0)
+  wv = round_w.eq(1).where((w0 := w[c, k].load()).cast(dtypes.half).float(), w0)
+  wk = has_taps.eq(1).where(wv + taps[b, 0, c // gc, K - 1 - k].load(), wv)
+  inv_sc = ((UOp.const(1, dtypes.weakint) + has_taps) * K + 1).cast(dtypes.float32).rsqrt()
+  return out[b, 0, c0.valid(ok)].store((xv + (sv * wk).reduce(k, arg=(Ops.ADD, 0))) * inv_sc).end(tid, wg, b).sink(
+    arg=KernelInfo(name="ring_conv", opts_to_apply=()))

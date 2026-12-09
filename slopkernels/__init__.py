@@ -333,6 +333,10 @@ def _b_attn_res() -> UOp:
 def _b_argmax() -> UOp:
   ba, vo = _t("batch", 1, 64), _t("vocab", 1)
   return _amd._argmax_kernel(_p(0, (ba, 1), "i32"), _p(1, (ba, vo), "f32"), vo)
+def _b_ring_conv() -> UOp:
+  B, R, C, K, H, ht, rw = _t("B", 1, 64), _t("R", 1, 512), _t("C", 1), _t("K", 1, 16), _t("H", 1, 256), _t("has_taps", 0, 1), _t("round_w", 0, 1)
+  return _amd._ring_conv_kernel(_p(0, (B, 1, C), "f32"), _p(1, (B, 1, C), "f32"), _p(2, (B, R, C), "f32"), _p(3, (C, K), "f32"),
+                                _p(4, (B, 1, H, K), "f32"), _v(5, "start_pos"), R, C, K, H, ht, rw)
 
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
@@ -344,6 +348,7 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "amd_gated_delta": _b_gd,
   "amd_attn_res_mix": _b_attn_res,
   "amd_argmax": _b_argmax,
+  "amd_ring_conv": _b_ring_conv,
 }
 
 def _emit(name:str, fn:Callable[[], UOp]) -> tuple[pathlib.Path, str]:
