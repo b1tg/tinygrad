@@ -352,6 +352,17 @@ def _b_moe_topk() -> UOp:
   tok, E, K = _t("tokens"), _t("E", 1, 512), _t("K", 1, 16)
   g, hb, nt, sc = _t("gating", 1, 4), _t("has_bias", 0, 1), _t("norm_topk", 0, 1), _t("scale", 0.0, 100.0, dtypes.float32)
   return _amd._moe_topk_kernel(_p(0, (tok, K), "f32"), _p(1, (tok, K), "i32"), _p(2, (tok, E), "f32"), _p(3, (E,), "f32"), E, K, g, hb, nt, sc)
+def _b_rel_kv_cache() -> UOp:
+  B, Hkv, N, D = _t("B", 1, 64), _t("Hkv", 1, 256), _t("N", 1), _t("D", 32, 512)
+  qc, neps = _t("qk_clip", 0.0, 1e6, dtypes.float32), _t("norm_eps", 0.0, 1.0, dtypes.float32)
+  return _amd._rel_kv_cache_kernel(_p(0, (1,), "f32"), _p(1, (B, Hkv, D), "f32"), _p(2, (B, Hkv, D), "f32"),
+                                   _p(3, (2, B, Hkv, N, D), "f16"), _v(4, "start_pos"), Hkv, D, qc, neps)
+
+def _b_rel_q_prep() -> UOp:
+  B, H, D = _t("B", 1, 64), _t("H", 1, 256), _t("D", 32, 512)
+  qc, lf, la = _t("qk_clip", 0.0, 1e6, dtypes.float32), _t("log_floor", 1.0, 1e6, dtypes.float32), _t("log_alpha", 0.0, 10.0, dtypes.float32)
+  return _amd._rel_q_prep_kernel(_p(0, (B, H, 1, D), "f16"), _p(1, (B, H, D), "f32"), _p(2, (H, D), "f32"),
+                                 _v(3, "start_pos"), H, D, qc, lf, la, _t("is_win", 0, 1), _t("round_w", 0, 1))
 
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
@@ -366,6 +377,8 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "amd_ring_conv": _b_ring_conv,
   "amd_loop_ctrl": _b_loop_ctrl,
   "amd_moe_topk": _b_moe_topk,
+  "amd_rel_kv_cache": _b_rel_kv_cache,
+  "amd_rel_q_prep": _b_rel_q_prep,
 }
 
 def _emit(name:str, fn:Callable[[], UOp]) -> tuple[pathlib.Path, str]:

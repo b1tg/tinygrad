@@ -302,6 +302,26 @@ class TestSlopKernelsUIR(unittest.TestCase):
       assert out is not None
       np.testing.assert_array_equal(Tensor(sel_u.after(out.uop)).numpy(), sel_r.numpy()[0])
       np.testing.assert_allclose(out.numpy(), pr_r, rtol=2e-3, atol=2e-3)
+  def test_exact_rel_prep(self):
+    dev, _ = self._require_amd()
+    from tinygrad.llm.model import _run_kernel, clip_norm
+    rng = np.random.default_rng(45)
+    q_np, qc_np = rng.normal(0, 0.5, (1, 4, 64)).astype(np.float32), rng.normal(0, 0.5, (4, 64)).astype(np.float32)
+    q, qc = _rt(q_np), _rt(qc_np)
+    for is_win, rw in ((0, 1), (1, 0)):
+      got = _run_kernel("amd_rel_q_prep", (1, 4, 1, 64), dev, q, qc, UOp.const(15), dtype=dtypes.half,
+                        B=1, H=4, D=64, qk_clip=2.0, log_floor=4.0, log_alpha=0.1, is_win=is_win, round_w=rw)
+      ls = 1.0 if is_win else 1.0 + 0.1 * np.log(max(1.0, 16.0 / 4.0))
+      ref = (clip_norm(q * (qc.cast(dtypes.half).float() if rw else qc), 2.0) * ls).cast(dtypes.half).numpy()[:, :, None, :]
+      assert got is not None
+      np.testing.assert_allclose(got.numpy(), ref, rtol=3e-3, atol=3e-3)
+    k, v = _rt(rng.normal(0, 0.5, (1, 2, 64)).astype(np.float32)), _rt(rng.normal(0, 0.5, (1, 2, 64)).astype(np.float32))
+    ckv = Tensor.zeros(2, 1, 2, 16, 64, dtype=dtypes.half).clone().realize()
+    d = _run_kernel("amd_rel_kv_cache", (1,), dev, k, v, ckv, UOp.const(7), B=1, Hkv=2, N=16, D=64, qk_clip=2.0, norm_eps=1e-6)
+    assert d is not None
+    d.realize()
+    np.testing.assert_allclose(ckv.numpy()[0, :, :, 7], clip_norm(k, 2.0).cast(dtypes.half).numpy(), rtol=3e-3, atol=3e-3)
+    np.testing.assert_allclose(ckv.numpy()[1, :, :, 7], v.rmsnorm(eps=1e-6).cast(dtypes.half).numpy(), rtol=3e-3, atol=3e-3)
 
   def test_multi_gpu_tp(self):
     if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required for 2-GPU TP")
