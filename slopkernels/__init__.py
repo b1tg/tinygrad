@@ -302,9 +302,17 @@ def _b_fa(rdna4:bool) -> UOp:
   mb, qfe, vkl, ql, D = _t("m_blks", 1, 4096), _t("q_start_from_end", 0, 1), _v(3, "valid_kv_len"), _v(4, "q_len"), db * 64
   args = (_p(0, (B, H, mb * 32, D), "f32").reshape((B * H, mb * 32, D)),
           _p(1, (B, H, mb * 32, D), "f16").reshape((B * H, mb * 32, D)), _p(2, (2, B, H_KV, nb * 32, D), "f16"))
-  vkl_e, qs_e = qfe.eq(1).where(vkl + voff, vkl + voff + ql), qfe.eq(1).where(vkl + voff - ql, vkl + voff)
-  k_sm = _amd._amd_flash_attention_smallm(*args, valid_kv_len=vkl_e, q_start=qs_e, d_blks=db, rdna4=rdna4)
-  k_gen = _amd._amd_flash_attention(*args, valid_kv_len=vkl_e, q_start=qs_e, d_blks=db, rdna4=rdna4)
+  if rdna4:
+    vkl_e, qs_e = qfe.eq(1).where(vkl + voff, vkl + voff + ql), qfe.eq(1).where(vkl + voff - ql, vkl + voff)
+    k_sm = _amd._amd_flash_attention_smallm(*args, valid_kv_len=vkl_e, q_start=qs_e, d_blks=db, rdna4=True)
+    k_gen = _amd._amd_flash_attention(*args, valid_kv_len=vkl_e, q_start=qs_e, d_blks=db, rdna4=True)
+    return UOp(Ops.WHERE, src=(mb.eq(1) & (db <= 2) & (nb >= 4), k_sm, k_gen))
+  vkl_e, qs_e = qfe.eq(1).where(vkl + voff, (vkl + voff + ql).minimum(nb * 32)), qfe.eq(1).where(vkl + voff - ql, vkl + voff)
+  W, E = _t("window", 0), _t("extent", 0, 65536)
+  rel = _p(5, (B, H, mb * 32, E.maximum(1)), "f32").reshape((B * H, mb * 32, E.maximum(1)))
+  sink = _p(6, (B, H, mb * 32), "f32").reshape((B * H, mb * 32))
+  k_sm = _amd._amd_flash_attention_smallm(*args, valid_kv_len=vkl_e, q_start=qs_e, d_blks=db, rdna4=False, rel=rel, sink=sink, window=W, extent=E)
+  k_gen = _amd._amd_flash_attention(*args, valid_kv_len=vkl_e, q_start=qs_e, d_blks=db, rdna4=False, rel=rel, sink=sink, window=W, extent=E)
   return UOp(Ops.WHERE, src=(mb.eq(1) & (db <= 2) & (nb >= 4), k_sm, k_gen))
 
 def _b_hc() -> UOp:

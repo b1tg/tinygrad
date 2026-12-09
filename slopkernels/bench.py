@@ -655,7 +655,8 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
     vlen_arg = fn if valid_len is None else valid_len
     v_hi, q_spec = max(fn, vlen_arg, 1), (("q_len", 1, fm) if q_start_from_end == 0 else fm)
     kw: dict[str, int | float] = dict(B=b, H=fh, H_KV=fhkv, m_blks=fm // 32, d_blks=fd // 64, n_blks=fn // 32,
-                                      valid_kv_offset=valid_kv_offset, q_start_from_end=q_start_from_end)
+                                      valid_kv_offset=valid_kv_offset, q_start_from_end=q_start_from_end,
+                                      **({} if arch == "rdna4" else {"window": 0, "extent": 0}))
     spec = KernelSpec(f"{arch}_flash_attn", (b, fh, fm, fd),
                       (((b, fh, fm, fd), dtypes.float16), ((2, b, fhkv, fn, fd), dtypes.float16), ("valid_kv_len", 0, v_hi), q_spec),
                       tuple(sorted(kw.items())))
@@ -737,6 +738,27 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
         out.numpy(), _rel_attn_ref(q_np, kv_np, rel_np, sink_np, vlen - 1, window), 5e-3, 5e-3)
     _add(f"flash_attn_decode_rel_H{fh}_KV{fhkv}_N{ctx}_V{vlen}_D{fd}{f'_W{window}' if window else ''}{f'_T{T}' if T > 1 else ''}",
          2 * fhkv * nkv * fd * 2 + T * fh * (fd * 6 + ext * 4), 4 * T * fh * nkv * fd, _setup, spec)
+
+  def _add_fa_pre_rel(fh:int, fhkv:int, ctx:int, fd:int, sp:int, window:int, ext:int, fm:int, q_len:int|None=None, nan_tail:bool=False) -> None:
+    ql = fm if q_len is None else q_len
+    kw: dict[str, int | float] = dict(B=1, H=fh, H_KV=fhkv, m_blks=fm // 32, d_blks=fd // 64, n_blks=ctx // 32,
+                                      valid_kv_offset=0, q_start_from_end=0, window=window, extent=ext)
+    spec = KernelSpec("rdna3_flash_attn", (1, fh, fm, fd), (((1, fh, fm, fd), dtypes.float16), ((2, 1, fhkv, ctx, fd), dtypes.float16),
+                      ("valid_kv_len", 0, ctx), ("q_len", 1, fm), ((1, fh, fm, ext), dtypes.float32), ((1, fh, fm), dtypes.float32)),
+                      tuple(sorted(kw.items())))
+    eff_vlen = min(sp + ql, ctx)
+    nkv = min(eff_vlen, window + fm) if window else eff_vlen
+    def _setup() -> tuple[tuple[Tensor | UOp, ...], VerifyFn]:
+      rng_r = np.random.default_rng(139 + ctx + window + fm + sp + fd)
+      q_np, kv_np = rng_r.normal(0, 0.2, (1, fh, fm, fd)).astype(np.float16), rng_r.normal(0, 0.2, (2, 1, fhkv, ctx, fd)).astype(np.float16)
+      rel_np, sink_np = rng_r.normal(0, 1, (1, fh, fm, ext)).astype(np.float32), rng_r.normal(0, 1, (1, fh, fm)).astype(np.float32)
+      if nan_tail and eff_vlen < ctx: kv_np[:, :, :, eff_vlen:, :] = np.nan
+      q, kv, rel, sink = (Tensor(a, device=dev).realize() for a in (q_np, kv_np, rel_np, sink_np))
+      return (q, kv, UOp.variable("valid_kv_len", 0, ctx).bind(sp), UOp.variable("q_len", 1, fm).bind(ql), rel, sink), lambda out: _assert_close(
+        out.numpy()[:, :, :ql], _rel_attn_ref(q_np[:, :, :ql], kv_np, rel_np[:, :, :ql], sink_np[:, :, :ql], sp, window), 5e-3, 5e-3)
+    _add(f"flash_attn_prefill_rel_H{fh}_KV{fhkv}_M{fm}{f'_Q{ql}' if ql != fm else ''}_N{ctx}_S{sp}_D{fd}{f'_W{window}' if window else ''}"
+         f"{'_nantail' if (nan_tail and eff_vlen < ctx) else ''}",
+         2 * fhkv * nkv * fd * 2 + fm * fh * (fd * 6 + ext * 4), 4 * fm * fh * nkv * fd, _setup, spec)
 
   def _add_gd(gh:int, gt:int, gd_k:int, ak:int, *, b:int=1, gd_v:int|None=None, start_pos:int=1, wide_alpha:bool=False) -> None:
     gv = gd_k if gd_v is None else gd_v
@@ -926,6 +948,13 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
       (32, 8, 32, 512, 128, "spike"), (32, 8, 256, 512, 128, "spike"), (32, 8, 512, 1024, 128, "spike"),
       (24, 4, 256, 512, 256, "spike"), (32, 8, 256, 512, 128, "lazy"), (32, 8, 256, 512, 128, "neg"),
     ): _add_fa_pre(fh, fhkv, fm, fn, fd, score_mode=sm)
+    if arch == "rdna3":
+      for fh, fhkv, ctx, fd, sp, win, ext, fm, ql, nt in (
+        (24, 8, 16384, 128, 10000, 1024, 1024, 32, None, False), (24, 8, 16384, 128, 10000, 0, 1024, 32, None, False),
+        (24, 8, 16384, 128, 10000, 1024, 1024, 256, None, False), (24, 8, 16384, 128, 10000, 0, 1024, 256, None, False),
+        (24, 8, 2048, 128, 1057, 1024, 1024, 32, 19, True), (24, 8, 2048, 128, 1057, 1024, 1024, 64, 41, True),
+        (16, 4, 1024, 256, 500, 256, 128, 64, None, True), (8, 2, 1024, 512, 500, 200, 128, 32, 19, True),
+      ): _add_fa_pre_rel(fh, fhkv, ctx, fd, sp, win, ext, fm, q_len=ql, nan_tail=nt)
 
   # ---- 5. Flash Attention Decode (all GQA 1..8, D=64..512, ctx 64..32768, ragged NaN tails, offsets, B=1..16) ----
   for fh, fhkv, ctx, fd, b, vl, voff in (
