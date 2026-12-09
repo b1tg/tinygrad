@@ -113,6 +113,20 @@ class TestCustomKernel(unittest.TestCase):
     self.assertEqual(prg.ranges, {})
     self.assertEqual(len([u for u in prg.src[1].src if u.op is Ops.BARRIER]), 1)
 
+  def test_no_war_barrier_for_prior_load(self):
+    # tmp is read before the k store-only loop; the k loop has no load from tmp so it must not get a WAR barrier inside k
+    def kernel(C:UOp, A:UOp) -> UOp:
+      l, k = UOp.range(4, 0, AxisType.LOCAL), UOp.range(4, 1)
+      tmp = UOp.placeholder((16,), dtypes.float, slot=0, addrspace=AddrSpace.LOCAL)
+      st0 = tmp[l].store(A[0, l])
+      v0 = tmp.after(st0)[(l + 1) % 4]
+      st1 = tmp.after(v0.barrier())[k * 4 + l].store(A[k, l]).end(k)
+      return C[l].store(v0 + tmp.after(st1)[(l + 2) % 4]).end(l).sink(arg=KernelInfo(opts_to_apply=()))
+    ast = Tensor.custom_kernel(Tensor.empty(4), Tensor.empty(4, 4), fxn=kernel)[0].schedule_linear().src[-1].src[0]
+    prg = to_program(ast, AMDLLVMRenderer(Target("AMD", arch="gfx1100")))
+    self.assertEqual(prg.ranges, {})
+    self.assertEqual(len([u for u in prg.src[1].src if u.op is Ops.BARRIER]), 3)
+
   def test_gemm_qkv(self):
     B, N, K_DIM, H_KV, REP, D = 2, 7, 6, 2, 2, 6
     H, QKV = H_KV * REP, H_KV * (REP + 2) * D
