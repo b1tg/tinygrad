@@ -144,6 +144,12 @@ class TestSlopKernelsUIR(unittest.TestCase):
     np.testing.assert_allclose(_krun("amd_gemv_f16_f32", (2, 64), dev, _rt(w_d), _rt(x_d), tokens=2, out_features=64, in_blks=1, val_chunk=4,
                                      arch=tgt[0]).numpy(),
                                x_d @ w_d.astype(np.float32).T, rtol=2e-3, atol=2e-3)
+    from tinygrad.llm.model import Linear
+    for wdt, outf, inf in ((dtypes.float32, 24, 1024), (dtypes.bfloat16, 24, 2048)):
+      lin, x_c = Linear(inf, outf, bias=False), _rt(rng.standard_normal((1, 1, inf)).astype(np.float32))
+      lin.weight = _rt(rng.standard_normal((outf, inf)).astype(np.float32), dt=wdt).cast(dtypes.float16)
+      with Context(SLOP=0): ref = lin(x_c).numpy()
+      with Context(SLOP=1): np.testing.assert_allclose(lin(x_c).numpy(), ref, rtol=2e-3, atol=2e-3)
     w_u8, w_ref = _make_q8_0(rng, 64, 1280)
     x1, x16 = rng.standard_normal((2, 1280)).astype(np.float32), rng.standard_normal((16, 1280)).astype(np.float16)
     _close(_qgemv(dev, w_u8, _rt(x1), sel0, g0, qtype=8, tokens=2, out_features=64, in_features=1280, arch=tgt[0]).numpy(), x1 @ w_ref.T, 3e-2)

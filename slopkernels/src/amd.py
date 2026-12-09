@@ -77,7 +77,9 @@ def _live_decode_chunks(vlen:UOp, C:UOp|int) -> UOp:
 
 @functools.cache
 def _amd_f16_gemv_kernel(out:UOp, w:UOp, x:UOp, *, in_blks:UOp, out_features:UOp, tokens:UOp, val_chunk:UOp, dpp:bool|UOp=True,
-                         lds_mt:bool=False, fdot2_1t:bool=False, split_k:bool=False, ku_l:int=2, vc_fixed:int|None=None) -> UOp:
+                         lds_mt:bool=False, fdot2_1t:bool=False, split_k:bool=False, ku_l:int=2, vc_fixed:int|None=None,
+                         round_w:int|UOp=0) -> UOp:
+  def _wf(v:UOp) -> UOp: return round_w.eq(1).where((vf := v.float()).cast(dtypes.half).float(), vf) if isinstance(round_w, UOp) else v.float()
   inf = in_blks * (32 * val_chunk)
   if fdot2_1t:
     n_k = (inf + 255) // 256
@@ -136,10 +138,10 @@ def _amd_f16_gemv_kernel(out:UOp, w:UOp, x:UOp, *, in_blks:UOp, out_features:UOp
       wk = (is_1t_lg | is_1t_sm).where(2, 4).minimum(n_k)
       w_rows = is_mt_hi.where(4, is_1t_sm.where(1, ((out_features >= 512) & (out_features % 2).eq(0)).where(2, 1)))
     elif w.dtype == dtypes.bfloat16:
-      wk = (tokens >= 4).where(2, 4).minimum(n_k)
+      wk = (tokens >= 4).where(2, (tokens.eq(1) & (out_features <= 128)).where(8, 4)).minimum(n_k)
       w_rows = (tokens >= 4).where((out_features % 4).eq(0).where(4, 1), ((out_features >= 1024) & (out_features % 2).eq(0)).where(2, 1))
     else:
-      wk = (tokens >= 5).where(8, 4).minimum(n_k)
+      wk = ((tokens >= 5) | (tokens.eq(1) & (out_features <= 128))).where(8, 4).minimum(n_k)
       w_rows = (tokens >= 5).where(1, ((out_features >= 1024) & (out_features % 2).eq(0)).where(2, 1))
     steps = (n_k + wk - 1) // wk
     rb = UOp.range(out_features // w_rows, 0, AxisType.GLOBAL)
@@ -151,10 +153,10 @@ def _amd_f16_gemv_kernel(out:UOp, w:UOp, x:UOp, *, in_blks:UOp, out_features:UOp
     w_buf = UOp.alloc((vc,), dtypes.float32, addrspace=AddrSpace.REG)
     if isinstance(vc, int):
       wv = _amd_load(w[out_row, col0], vc, stream=True)
-      w_r = w_buf.after(UOp.group(*(w_buf.after(s)[j].store(wv[j].float()) for j in range(vc))))
+      w_r = w_buf.after(UOp.group(*(w_buf.after(s)[j].store(_wf(wv[j])) for j in range(vc))))
     else:
       u = UOp.range(vc, 6, AxisType.UPCAST)
-      w_r = w_buf.after(w_buf.after(s)[u].store(w[out_row, col0 + u].load(arg="nontemporal").float()).end(u))
+      w_r = w_buf.after(w_buf.after(s)[u].store(_wf(w[out_row, col0 + u].load(arg="nontemporal"))).end(u))
     t_r, u2 = UOp.range(tokens, 8), UOp.range(vc, 7, AxisType.UPCAST)
     dot = (w_r[u2].load() * x[t_r, col0 + u2].load().float()).reduce(u2, arg=(Ops.ADD, 0))
     upd = acc[t_r].store(acc.after(s)[t_r].load() + ok.where(dot, UOp.const(0.0, dtypes.float32))).end(t_r, s)
@@ -172,7 +174,7 @@ def _amd_f16_gemv_kernel(out:UOp, w:UOp, x:UOp, *, in_blks:UOp, out_features:UOp
   i_r, ku_r, u = UOp.range(n_blks, 4), UOp.range(ku, 7, AxisType.UPCAST), UOp.range(vc, 6, AxisType.UPCAST)
   col = ((i_r * ku + ku_r) * 32 + lane) * vc + u
   w_buf = UOp.alloc((ku, vc), dtypes.float32, addrspace=AddrSpace.REG)
-  w_r = w_buf.after(w_buf.after(i_r)[ku_r, u].store(w[out_row, col].load(arg="nontemporal").float()).end(u, ku_r))
+  w_r = w_buf.after(w_buf.after(i_r)[ku_r, u].store(_wf(w[out_row, col].load(arg="nontemporal"))).end(u, ku_r))
   t_r, ku2, u2 = UOp.range(tokens, 8), UOp.range(ku, 11, AxisType.UPCAST), UOp.range(vc, 10, AxisType.UPCAST)
   col2 = ((i_r * ku + ku2) * 32 + lane) * vc + u2
   dot = (w_r[ku2, u2].load() * x[t_r, col2].load().float()).reduce(u2, ku2, arg=(Ops.ADD, 0))

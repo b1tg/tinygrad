@@ -39,17 +39,20 @@ def _t(name:str, lo:int|float=1, hi:int|float=1 << 20, dt:DType=dtypes.weakint) 
 
 def _b_gemv(wdt:str, xdt:str) -> UOp:
   tok, ib, outf, vc, dpp = _t("tokens"), _t("in_blks"), _t("out_features"), _t("val_chunk", 1, 4), _t("arch", 9, 12) >= 11
+  rw: int|UOp = 0 if wdt == "f16" else _t("round_w", 0, 1)
   inf = ib * (32 * vc)
   args = (_p(0, (tok, outf), "f32"), _p(1, (outf, inf), wdt), _p(2, (tok, inf), xdt))
-  k_base = _amd._amd_f16_gemv_kernel(*args, in_blks=ib, out_features=outf, tokens=tok, val_chunk=vc, dpp=dpp)
-  k_split = _amd._amd_f16_gemv_kernel(*args, in_blks=ib, out_features=outf, tokens=tok, val_chunk=vc, dpp=dpp, split_k=True)
+  k_base = _amd._amd_f16_gemv_kernel(*args, in_blks=ib, out_features=outf, tokens=tok, val_chunk=vc, dpp=dpp, round_w=rw)
+  k_split = _amd._amd_f16_gemv_kernel(*args, in_blks=ib, out_features=outf, tokens=tok, val_chunk=vc, dpp=dpp, split_k=True, round_w=rw)
   if wdt == "bf16":
-    k_split8 = _amd._amd_f16_gemv_kernel(*args, in_blks=ib, out_features=outf, tokens=tok, val_chunk=vc, dpp=dpp, split_k=True, vc_fixed=8)
+    k_split8 = _amd._amd_f16_gemv_kernel(*args, in_blks=ib, out_features=outf, tokens=tok, val_chunk=vc, dpp=dpp, split_k=True, vc_fixed=8,
+                                         round_w=rw)
     k_split = UOp(Ops.WHERE, src=((inf % 256).eq(0), k_split8, k_split))
   vc_eff = UOp.const(4, dtypes.weakint) if wdt == "f16" else ((inf % 256).eq(0).where(8, vc) if wdt == "bf16" else vc)
   n_k_gen = inf // (32 * vc_eff)
-  split_ok = ((tok <= 8) & (outf >= 2048) & (n_k_gen >= 8) if wdt == "f32" else (
-    (tok.eq(1) | (tok.eq(4) & (outf % 4).eq(0))) & (outf >= 1024) & (n_k_gen >= 4) & (n_k_gen % 4).eq(0) if wdt == "bf16" else
+  split_ok = ((((tok <= 8) & (outf >= 2048)) | (tok.eq(1) & (outf <= 256))) & (n_k_gen >= 8) if wdt == "f32" else (
+    (((tok.eq(1) | (tok.eq(4) & (outf % 4).eq(0))) & (outf >= 1024) & (n_k_gen >= 4) & (n_k_gen % 4).eq(0)) |
+     (tok.eq(1) & (outf <= 256) & (n_k_gen >= 8))) if wdt == "bf16" else
     ((tok.eq(1) & (outf >= 1024)) | ((tok >= 9) & (tok <= 12) & (outf >= 4096) & (outf % 4).eq(0))) & (n_k_gen >= 4)))
   k_gen = UOp(Ops.WHERE, src=(split_ok, k_split, k_base))
   if wdt != "f16": return k_gen
