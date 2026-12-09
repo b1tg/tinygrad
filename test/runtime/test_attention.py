@@ -1,6 +1,6 @@
 import unittest, math
 import numpy as np
-from tinygrad import Tensor, dtypes, nn, UOp, TinyJit
+from tinygrad import Context, Tensor, dtypes, nn, UOp, TinyJit
 from tinygrad.llm.model import (
   GatedDeltaNetBlock, SSMConfig, TransformerBlock, TransformerConfig, MLATransformerBlock, Indexer, IndexerConfig,
   HyperConnection, HCConfig, AttentionResidual, GatedResidual, PLELayer, PLEConfig, Compressor, _verify_draft, _causal_mask,
@@ -224,6 +224,30 @@ class TestAttention(unittest.TestCase):
     indexer.attn_q_b.weight = indexer.proj.weight = Tensor.ones(1, 2)
     x, keys, candidates = Tensor.ones(1, 1, 2), Tensor([[[6.], [5.]]]), Tensor([[[[False, True]]]])
     np.testing.assert_array_equal(indexer(x, x, (1,), None, keys, candidates.cat(candidates, dim=1)).numpy(), [[[[0, 1]], [[0, 1]]]])
+
+  def test_compressed_attention_slop_matches_ref(self):
+    from dataclasses import replace
+    from tinygrad.llm.model import CompressedAttentionBlock, IndexerCandsConfig
+    idx = IndexerConfig(n_heads=16, head_dim=64, top_k=4, kpool=1, norm_eps=1e-5, rope_dim=64, rope_interleave=True,
+                        candidates=IndexerCandsConfig(source_layer=0, top_k_blocks=2, block_size=4))
+    cfg = self._make_config(dim=64, hidden_dim=64, n_heads=8, n_kv_heads=1, head_dim=64, rope_dim=64, v_head_dim=64, max_context=32,
+                            q_lora_rank=32, sliding_window=4, compress_ratios=(1, 1), kv_source_layers=(0,), compress_rope_theta=10000.0,
+                            o_groups=2, o_lora_rank=32, indexer=idx)
+    seq_np = (np.random.default_rng(17).standard_normal((1, 14, 64)) * 0.25).astype(np.float32)
+    def run(slop:int):
+      with Context(SLOP=slop):
+        b0, r = CompressedAttentionBlock(cfg, 1, None), np.random.default_rng(19)
+        b1 = CompressedAttentionBlock(replace(cfg, indexer=replace(idx, candidates=None)), 1, b0)
+        for b in (b0, b1):
+          for p in nn.state.get_parameters(b): p.assign(Tensor(r.standard_normal(p.shape).astype(np.float32) * 0.15)).realize()
+        seq = Tensor(seq_np)
+        for b in (b0, b1): b._init_state(seq[:, :12])
+        outs = []
+        for s, e, pos in ((0, 12, 0), (12, 13, 12), (13, 14, 13)):
+          h, m0, _ = b0(seq[:, s:e], (pos,))
+          outs.append(b1(h, (pos,), m0)[0].numpy())
+        return outs
+    for r, g in zip(run(0), run(1)): np.testing.assert_allclose(g, r, rtol=2e-2, atol=2e-2)
 
   def test_compressor(self):
     # ratio 4 (overlap): pool j weighs the first half of pool j-1's keys and the second half of its own, tokens 0-1 come from the rolling state

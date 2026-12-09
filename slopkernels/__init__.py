@@ -327,6 +327,45 @@ def _b_topk_indices() -> UOp:
   rows, N, k, dpp = _t("rows", 1, 65536), _t("N", 1, 1 << 21), _t("k", 1, 4096), _t("arch", 9, 12) >= 11
   return _amd._amd_topk_indices_kernel(_p(0, (rows, k), "i32"), _p(1, (rows, N), "f32"), _p(2, (rows,), "i32"), k_out=k, dpp=dpp)
 
+def _b_indexer_scores() -> UOp:
+  B, T, H, db = _t("B", 1, 64), _t("T", 1, 1024), _t("H", 1, 64), _t("db", 1, 4)
+  P, ratio, dpp = _t("P", 1, 1 << 21), _t("ratio", 1, 256), _t("arch", 9, 12) >= 11
+  cm, kb, bs = _t("cm", 0, 2), _t("kb", 0, 4096), _t("bs", 1, 4096)
+  rows, D, pos, k_blk_s = B * T, db * 64, _v(6, "pos"), kb.maximum(1)
+  n_blks_max, s_cand, t_grp = ((P + bs - 1) // bs).maximum(1), k_blk_s * bs, (T >= 4).where(4, (T >= 2).where(2, 1))
+  def _g(n:UOp, m8:int, m32:int) -> UOp:
+    return T.eq(1).where((nb := (n + 15) // 16).minimum(256), (T <= 8).where(nb.minimum(m8), nb.minimum(m32))).maximum(1)
+  p_iq, p_w = _p(1, (B, T, H, D), "f16").reshape((rows, H, D)), _p(2, (B, T, H), "f32").reshape((rows, H))
+  p_ik, p_ci = _p(3, (B, P, D), "f16"), _p(4, (B, T, k_blk_s), "i32").reshape((rows, k_blk_s))
+  k_sc = _amd._amd_compressed_indexer_scores_kernel(
+    _p(0, (B, T, P), "f32").reshape((rows, P)), p_iq, p_w, p_ik, None,
+    pos=pos, T=T, ratio=ratio, grid_p=_g(P, 128, 32), t_grp=t_grp, dpp=dpp)
+  k_bm = _amd._amd_block_max_kernel(_p(0, (B, T, n_blks_max), "f32").reshape((rows, n_blks_max)),
+                                    _p(5, (B, T, P), "f32").reshape((rows, P)), pos=pos, T=T, ratio=ratio, bs=bs)
+  k_sc_c = _amd._amd_compressed_indexer_scores_kernel(
+    _p(0, (B, T, s_cand), "f32").reshape((rows, s_cand)), p_iq, p_w, p_ik, p_ci,
+    pos=pos, T=T, ratio=ratio, grid_p=_g(s_cand, 64, 16), t_grp=1, cand_bs=bs, dpp=dpp)
+  return UOp(Ops.WHERE, src=(cm.eq(0), k_sc, UOp(Ops.WHERE, src=(cm.eq(1), k_bm, k_sc_c))))
+
+def _b_compressed_attn() -> UOp:
+  B, H, T, db = _t("B", 1, 64), _t("H", 1, 256), _t("T", 1, 1024), _t("db", 1, 8)
+  S, P, K = _t("S", 1, 65536), _t("P", 1, 1 << 21), _t("K", 1, 4096)
+  ratio, use_idx, dpp = _t("ratio", 0, 256), _t("use_idx", 0, 1), _t("arch", 9, 12) >= 11
+  C = (T.eq(1) & ((ratio > 0) | (S >= 256))).where(8, ((T <= 8) & (ratio > 0)).where(4, 1))
+  G, waves, D, W, pos = (H % 2).eq(0).where(2, 1), T.eq(1).where(8, 4), db * 64, S + T, _v(6, "pos")
+  p_q, p_kw, p_pl = _p(1, (B, H, T, D), "f16"), _p(2, (B, W, D), "f16"), _p(3, (B, P, D), "f16")
+  p_ix, p_sk = _p(4, (use_idx.eq(1).where(B * T * K, 1),), "i32"), _p(5, (H,), "f32")
+  kw_a = dict(pos=pos, d_blks=db, S=S, ratio=ratio, use_idx=use_idx, K_top=K, G=G, waves=waves, dpp=dpp)
+  k_direct = _amd._amd_compressed_attn_partial(_p(0, (B, H, T, D), "f32"), None, p_q, p_kw, p_pl, p_ix, p_sk, **kw_a)
+  k_part = _amd._amd_compressed_attn_partial(_p(0, (B, H, T * C, D), "f16"), _p(1, (B, H, T * C, 2), "f32"), _p(2, (B, H, T, D), "f16"),
+                                             _p(3, (B, W, D), "f16"), _p(4, (B, P, D), "f16"),
+                                             _p(5, (use_idx.eq(1).where(B * T * K, 1),), "i32"), None, **kw_a)
+  k_comb = _amd._amd_compressed_attn_combine(_p(0, (B, H, T, D), "f32"), _p(1, (B, H, T * C, D), "f16"),
+                                             _p(2, (B, H, T * C, 2), "f32"), _p(3, (H,), "f32"), d_blks=db, C=C, dpp=dpp)
+  partial, stats = UOp.alloc((B, H, T * C, D), dtypes.half, slot=0), UOp.alloc((B, H, T * C, 2), dtypes.float32, slot=1)
+  cp = k_part.call(partial, stats, p_q, p_kw, p_pl, p_ix, pos)
+  return UOp(Ops.WHERE, src=(C.eq(1), k_direct, UOp.sink(k_comb.call(_p(0, (B, H, T, D), "f32"), partial.after(cp), stats.after(cp), p_sk))))
+
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
   "amd_gemv_quant_f32": _b_qgemv,
@@ -336,6 +375,8 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "amd_hc_coeffs": _b_hc,
   "amd_gated_delta": _b_gd,
   "amd_topk_indices": _b_topk_indices,
+  "amd_indexer_scores": _b_indexer_scores,
+  "amd_compressed_attn": _b_compressed_attn,
 }
 
 def _emit(name:str, fn:Callable[[], UOp]) -> tuple[pathlib.Path, str]:
