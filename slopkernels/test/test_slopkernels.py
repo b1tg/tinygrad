@@ -334,6 +334,22 @@ class TestSlopKernelsUIR(unittest.TestCase):
       with Context(SLOP=1):
         np.testing.assert_allclose(rn(x).numpy(), ref, rtol=2e-3, atol=2e-3)
         np.testing.assert_allclose(rn(x, 1).numpy(), ref_s, rtol=2e-3, atol=2e-3)
+  def test_exact_rel_bias(self):
+    dev, _ = self._require_amd()
+    from tinygrad.llm.model import _run_kernel, clip_norm
+    rng = np.random.default_rng(49)
+    for is_win, lazy in ((0, True), (1, False)):
+      B, H, E, R, sp = 1, 24, 256, 16, 128
+      rq_np = rng.normal(0, 0.5, (B, H, R)).astype(np.float32)
+      rc_np, rb_np = rng.normal(0, 0.5, (H, R)).astype(np.float32), rng.normal(0, 0.5, (E, R)).astype(np.float32)
+      rq, rc, rb = _rt(rq_np), _rt(rc_np), _rt(rb_np)
+      rc_e, rb_e = (rc.cast(dtypes.half), rb.cast(dtypes.half)) if lazy else (rc, rb)
+      ls = 1.0 if is_win else float(1.0 + 0.5 * np.log(max(1.0, (sp + 1) / 32.0)))
+      ref = (clip_norm(rq.unsqueeze(1) * rc_e, 5.0) * ls @ rb_e.T).transpose(1, 2).numpy()
+      got = _run_kernel("amd_rel_bias", (B, H, 1, E), dev, rq, rc, rb, UOp.const(sp), B=B, H=H, E=E, R=R,
+                        rel_clip=5.0, log_floor=32.0, log_alpha=0.5, is_win=is_win, round_c=int(lazy), round_b=int(lazy))
+      assert got is not None
+      np.testing.assert_allclose(got.numpy(), ref, rtol=3e-3, atol=3e-3)
 
   def test_multi_gpu_tp(self):
     if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required for 2-GPU TP")

@@ -931,8 +931,24 @@ class RelAttentionBlock(TransformerBlock):
     q_lin = self.attn_q(xq).reshape(B, T, H, -1).float()
     k = self._conv(self.attn_k_conv, self.attn_k(xk), None if window else self.attn_k_conv_proj(xk)).reshape(B, T, cfg.n_kv_heads, -1)
     v = self._conv(self.attn_v_conv, self.attn_v(xv), None if window else self.attn_v_conv_proj(xv)).reshape(B, T, cfg.n_kv_heads, -1)
-    rel_q = clip_norm(self.attn_rel(xq).reshape(B, T, H, -1).float() * self.attn_rel_clip["weight"], ra.rel_clip) * log_scale
-    rel = (rel_q @ self.attn_rel_bias["weight"].T).transpose(1, 2)  # (B, H, T, E)
+    rel_lin = self.attn_rel(xq).reshape(B, T, H, -1).float()
+    rc_w, rb_w = self.attn_rel_clip["weight"], self.attn_rel_bias["weight"]
+    R, E, sp = int(rel_lin.shape[-1]), int(rb_w.shape[0]), start_pos[0]
+    rel: Tensor|None = None
+    if (_amd_target(x.device) is not None and isinstance(B, int) and B <= 64 and T == 1 and H <= 64 and R <= 32 and E <= 65536
+        and all(t.uop.axis is None for t in (rel_lin, rc_w, rb_w))):
+      uc, ub = rc_w.uop, rb_w.uop
+      rw_c = int(uc.op is Ops.CAST and uc.dtype == dtypes.half and uc.src[0].dtype == dtypes.float and uc.src[0].contiguous_view() is not None)
+      rw_b = int(ub.op is Ops.CAST and ub.dtype == dtypes.half and ub.src[0].dtype == dtypes.float and ub.src[0].contiguous_view() is not None)
+      if (rw_c or rc_w.dtype == dtypes.float) and (rw_b or rb_w.dtype == dtypes.float):
+        rel = _run_kernel("amd_rel_bias", (B, H, 1, E), x.device, rel_lin.reshape(B, H, R).contiguous(),
+                          (Tensor(uc.src[0]) if rw_c else rc_w).contiguous(), (Tensor(ub.src[0]) if rw_b else rb_w).contiguous(),
+                          sp if isinstance(sp, UOp) else UOp.const(int(sp)), B=B, H=H, E=E, R=R, rel_clip=float(ra.rel_clip),
+                          log_floor=float(ra.log_scale_floor), log_alpha=float(ra.log_scale_alpha), is_win=int(bool(window)),
+                          round_c=rw_c, round_b=rw_b)
+    if rel is None:
+      rel_q = clip_norm(rel_lin * rc_w, ra.rel_clip) * log_scale
+      rel = (rel_q @ rb_w.T).transpose(1, 2)  # (B, H, T, E)
     sink_raw = self.attn_sink_proj(xq)
     N, Hkv, D, sp, T_pad, attn = int(self.cache_kv.shape[3]), cfg.n_kv_heads, cfg.head_dim, start_pos[0], rel.max_shape[2], None
     sp_u = sp if isinstance(sp, UOp) else UOp.const(int(sp))

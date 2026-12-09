@@ -1476,3 +1476,27 @@ def _rmsnorm_kernel(out:UOp, x:UOp, w:UOp, D:UOp, eps:UOp, round_w:UOp, x_stride
   wv = round_w.eq(1).where(w0.cast(dtypes.half).float(), w0)
   return out[tok, (d0_2 + u2).valid(ok2)].store(x[xr, d0_2 + u2].load() * rms * wv).end(u2, it2, lane, wave, tok).sink(
     arg=KernelInfo(name="rmsnorm", opts_to_apply=()))
+def _rel_bias_kernel(out:UOp, rel_q:UOp, rel_clip_w:UOp, rel_bias_w:UOp, start_pos:UOp, H:UOp, E:UOp, R:UOp,
+                     rel_clip:UOp, log_floor:UOp, log_alpha:UOp, is_win:UOp, round_c:UOp, round_b:UOp) -> UOp:
+  pos = _unbind(start_pos)
+  b, eb = UOp.range(out.shape[0], 0, AxisType.GLOBAL), UOp.range((E + 63) // 64, 1, AxisType.GLOBAL)
+  wave, lane = UOp.range(2, 2, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
+  tid, rq_lds = wave * 32 + lane, UOp.alloc((H, R), dtypes.float32, addrspace=AddrSpace.LOCAL)
+  rb_lds = UOp.alloc((64, R), dtypes.float32, addrspace=AddrSpace.LOCAL)
+  h_it = UOp.range((H + 1) // 2, 3)
+  h, ok_r, rs = h_it * 2 + wave, lane < R, lane.minimum(R - 1)
+  ok_h, hs = h < H, h.minimum(H - 1)
+  c0 = rel_clip_w[hs, rs].load()
+  v = rel_q[b, hs, rs].load() * round_c.eq(1).where(c0.cast(dtypes.half).float(), c0)
+  ss = warp_reduce(ok_r.where(v * v, 0.0), full_wave=True)
+  ls = is_win.eq(1).where(1.0, 1.0 + log_alpha * _fast_log2(((pos + 1).cast(dtypes.float32) * log_floor.reciprocal()).maximum(1.0)) * math.log(2.0))
+  sc = rel_clip * ss.sqrt().maximum(rel_clip).reciprocal() * ls
+  rq_st = rq_lds[h.valid(ok_h), lane.valid(ok_r)].store(v * sc).end(h_it)
+  e, r_ld = eb * 64 + tid, UOp.range(R, 4)
+  ok_e, es = e < E, e.minimum(E - 1)
+  b0_v = rel_bias_w[es, r_ld].load()
+  rb_st = rb_lds[tid, r_ld].store(round_b.eq(1).where(b0_v.cast(dtypes.half).float(), b0_v)).end(r_ld)
+  b0 = UOp.group(rq_st, rb_st).barrier()
+  hd, rd = UOp.range(H, 5), UOp.range(R, 6)
+  acc = (rq_lds.after(b0)[hd, rd].load() * rb_lds.after(b0)[tid, rd].load()).reduce(rd, arg=(Ops.ADD, 0))
+  return out[b, hd, 0, e.valid(ok_e)].store(acc).end(hd, lane, wave, eb, b).sink(arg=KernelInfo(name="rel_bias", opts_to_apply=()))
