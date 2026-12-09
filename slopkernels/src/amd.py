@@ -1296,3 +1296,20 @@ def _hc_coeffs_kernel(out:UOp, mix:UOp, flat:UOp, base:UOp, scale:UOp, count:int
   c = reg.after(reg[0].store(cv * ((it % 2).eq(0).where(colsum(cv), rowsum(cv)) + eps).reciprocal()).end(it))[0].load()
   return out[token, is_comb.where(lane + 8, lane - 16).valid(wave.eq(0) & (lane < 24))].store(is_comb.where(c, prepost)).end(lane, wave, token).sink(
     arg=KernelInfo(name="hc_coeffs", opts_to_apply=()))
+
+def _ring_conv_kernel(out:UOp, x:UOp, state:UOp, w:UOp, taps:UOp, start_pos:UOp, t_valid:UOp,
+                      R:UOp, C:UOp, K:UOp, H:UOp, has_taps:UOp, round_w:UOp) -> UOp:
+  pos, tv, nt = _unbind(start_pos), _unbind(t_valid), 64
+  b, t = UOp.range(out.shape[0], 0, AxisType.GLOBAL), UOp.range(out.shape[1], 4, AxisType.GLOBAL)
+  wg, tid = UOp.range((C + nt - 1) // nt, 1, AxisType.GLOBAL), UOp.range(nt, 2, AxisType.LOCAL)
+  ok, c, gc = (c0 := wg * nt + tid) < C, c0.minimum(C - 1), C // H
+  xv, k = x[b, t, c].load(), UOp.range(K, 3)
+  dt = t - (K - 1) + k
+  s = pos + dt
+  sv = (dt >= 0).where(x[b, dt.maximum(0), c].load(), (s >= 0).where(state[b, s.maximum(0) % R, c].load(), 0.0))
+  wv = round_w.eq(1).where((w0 := w[c, k].load()).cast(dtypes.half).float(), w0)
+  wk = has_taps.eq(1).where(wv + taps[b, t, c // gc, K - 1 - k].load(), wv)
+  inv_sc = ((UOp.const(1, dtypes.weakint) + has_taps) * K + 1).cast(dtypes.float32).rsqrt()
+  st_s = state[b, ((pos + t) % R).valid(ok & (t < tv)), c].store(xv)
+  out_s = out[b, t, c0.valid(ok)].store((xv + (sv * wk).reduce(k, arg=(Ops.ADD, 0))) * inv_sc)
+  return UOp.group(out_s, st_s).end(tid, wg, t, b).sink(arg=KernelInfo(name="ring_conv", opts_to_apply=()))

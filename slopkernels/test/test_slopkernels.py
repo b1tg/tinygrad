@@ -223,6 +223,27 @@ class TestSlopKernelsUIR(unittest.TestCase):
 
   def test_exact_flash_decode_rel_prefill(self): self._check_flash_decode_rel(504, 300, 300, 64, 3, 2, 2, 512, 16)
 
+  def test_exact_ring_conv(self):
+    self._require_amd()
+    from tinygrad.llm.model import RelAttentionBlock, RelAttnConfig, TransformerConfig
+    rng = np.random.default_rng(39)
+    cfg = TransformerConfig(1, 128, 128, 4, 2, 1e-6, 32, 32, 10000.0, 32, 32, rel_attn=RelAttnConfig(8, 16, 1.0, 1.0, 1, 0.0, 4))
+    for use_taps in (False, True):
+      b0, b1 = RelAttentionBlock(cfg), RelAttentionBlock(cfg)
+      w = _rt(rng.normal(0, 0.3, (64, 4)).astype(np.float32)).cast(dtypes.float16)
+      for blk in (b0, b1):
+        blk.attn_k_conv["weight"] = w
+        blk.conv_states = {w: Tensor.zeros(1, 40, 64).clone().realize()}
+      for pos, T in ((0, 3), (3, 4), (7, 32), (39, 1), (40, UOp.variable("T", 1, 16).bind(5)), (45, 1)):
+        Tm, Tv = (T.vmax, int(T.unbind()[1])) if isinstance(T, UOp) else (T, T)
+        x = _rt(rng.normal(0, 0.5, (1, Tm, 64)).astype(np.float32))[:, :T]
+        taps = _rt(rng.normal(0, 0.2, (1, Tm, 8)).astype(np.float32))[:, :T] if use_taps else None
+        b0.start_pos, b1.start_pos = pos, pos
+        with Context(SLOP=0): ref = b0._conv(b0.attn_k_conv, x, taps).pad_to((1, Tm, 64))[:, :Tv].numpy()
+        with Context(SLOP=1): got = b1._conv(b1.attn_k_conv, x, taps).pad_to((1, Tm, 64))[:, :Tv].numpy()
+        np.testing.assert_allclose(got, ref, rtol=2e-3, atol=2e-3)
+      np.testing.assert_allclose(b1.conv_states[w].numpy(), b0.conv_states[w].numpy(), rtol=1e-5, atol=1e-5)
+
   def test_multi_gpu_tp(self):
     if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required for 2-GPU TP")
     devs, rng = ("AMD:0", "AMD:1"), np.random.default_rng(31)
