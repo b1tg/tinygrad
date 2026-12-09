@@ -3,7 +3,7 @@ import numpy as np
 from tinygrad import Tensor, dtypes, nn, UOp, TinyJit
 from tinygrad.llm.model import (
   GatedDeltaNetBlock, SSMConfig, TransformerBlock, TransformerConfig, MLATransformerBlock, Indexer, IndexerConfig,
-  HyperConnection, HCConfig, AttentionResidual, GatedResidual, PLELayer, PLEConfig, Compressor, _verify_draft, _causal_mask,
+  HyperConnection, HCConfig, AttentionResidual, GatedResidual, PLELayer, PLEConfig, Compressor, _verify_draft, _causal_mask, tempered_logits,
   apply_rope as apply_rope_new, precompute_freqs_cis, pairwise_topk, short_conv, RelAttnConfig, RelAttentionBlock, sink_attention,
 )
 from tinygrad.llm.gguf import GGUFPackedTable
@@ -556,6 +556,21 @@ class TestDSpark(unittest.TestCase):
     np.testing.assert_array_equal(jit_spec(logits, q_dummy, toks_g, t0).numpy(), exp_g)
     np.testing.assert_array_equal(jit_spec(p_eq, q_eq, toks_s, t1).numpy(), [[2, 2, 2, 2, 0]] * 3)
     np.testing.assert_array_equal(jit_spec(logits, q_dummy, toks_g, t0).numpy(), exp_g)
+
+  def test_tempered_logits_align(self):
+    def mk(v:int):
+      return TransformerConfig(num_blocks=1, dim=8, hidden_dim=8, n_heads=1, n_kv_heads=1, norm_eps=1e-5, vocab_size=v,
+                               head_dim=8, rope_theta=10000.0, rope_dim=8, v_head_dim=8, max_context=8)
+    x = np.full((1, 4100), -1000.0, dtype=np.float32)
+    x[0, 4099] = -500.0
+    out = tempered_logits(Tensor(x), Tensor([1.0]), mk(4100)).realize()
+    self.assertEqual(out.shape, (1, 8192))
+    self.assertEqual(int(out.argmax(-1).item()), 4099)
+    probs = out.softmax(-1).numpy()
+    np.testing.assert_allclose(probs[0, :4100].sum(), 1.0, atol=1e-6)
+    np.testing.assert_array_equal(probs[0, 4100:], 0.0)
+    self.assertEqual(tempered_logits(Tensor.zeros(1, 32), Tensor([1.0]), mk(32)).shape, (1, 32))
+    self.assertEqual(tempered_logits(Tensor.zeros(1, 8192), Tensor([1.0]), mk(8192)).shape, (1, 8192))
 
 if __name__ == '__main__':
   unittest.main()

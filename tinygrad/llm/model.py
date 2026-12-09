@@ -301,8 +301,9 @@ def topk_mask(x:Tensor, k:int) -> Tensor: return x.zeros_like(dtype=dtypes.bool)
 
 def tempered_logits(logits:Tensor, temperature:Tensor, config:TransformerConfig) -> Tensor:
   if (cap:=config.logit_softcap): logits = (logits / cap).tanh() * cap
-  # mask instead of slicing so argmax keeps a splittable width
-  if (pad:=logits.shape[-1] - config.vocab_size): logits = logits[..., :config.vocab_size].pad((0, pad), value=-math.inf)
+  # mask and align to 4096 so argmax keeps a splittable width
+  target_w = round_up(int(logits.shape[-1]), 4096) if int(logits.shape[-1]) > 4096 else int(logits.shape[-1])
+  if (pad:=target_w - config.vocab_size) > 0: logits = logits[..., :config.vocab_size].pad((0, pad), value=-math.inf)
   return logits / temperature.maximum(1e-12)
 
 # Gumbel-max trick: argmax(logits/temp - log(-log(uniform))) is equivalent to sampling from softmax(logits/temp)
