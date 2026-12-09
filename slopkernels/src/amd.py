@@ -1296,3 +1296,28 @@ def _hc_coeffs_kernel(out:UOp, mix:UOp, flat:UOp, base:UOp, scale:UOp, count:int
   c = reg.after(reg[0].store(cv * ((it % 2).eq(0).where(colsum(cv), rowsum(cv)) + eps).reciprocal()).end(it))[0].load()
   return out[token, is_comb.where(lane + 8, lane - 16).valid(wave.eq(0) & (lane < 24))].store(is_comb.where(c, prepost)).end(lane, wave, token).sink(
     arg=KernelInfo(name="hc_coeffs", opts_to_apply=()))
+
+def _attn_res_mix_kernel(out:UOp, xs:UOp, w:UOp, ns:UOp, nq:UOp, f:UOp, normed:UOp, round_w:UOp, norm_eps:UOp) -> UOp:
+  def lds(sh:tuple[int|UOp, ...]) -> UOp: return UOp.alloc(sh, dtypes.float32, addrspace=AddrSpace.LOCAL)
+  tok, lane, wave = UOp.range(out.shape[0], 0, AxisType.GLOBAL), UOp.range(32, -1, AxisType.WARP), UOp.range(8, 1, AxisType.LOCAL)
+  tid, n_v4, nq1, df, is_n = wave * 32 + lane, f // 4, nq + 1, f.cast(dtypes.float32), normed.eq(1)
+  n_it, t0, lds_r, st_lds, coeff_lds = (n_v4 + 255) // 256, tid.eq(0), lds((nq1, 8)), lds((nq1, ns)), lds((nq, ns))
+  n, qa, it, u = UOp.range(ns, 2), UOp.range(nq1, 3), UOp.range(n_it, 4), UOp.range(4, 17, AxisType.UPCAST)
+  ok, d0 = (i4 := tid + it * 256) < n_v4, i4.minimum(n_v4 - 1) * 4
+  xv, wv = xs[tok, n, d0 + u].load(), w[qa.minimum(nq - 1), d0 + u].load()
+  rhs = (qa < nq).where(round_w.eq(1).where(wv.cast(dtypes.half).float(), wv), xv)
+  b1 = lds_r.after(n)[qa, wave.valid(lane.eq(0))].store(
+    warp_reduce(ok.where(xv * rhs, 0.0).reduce(u, it, arg=(Ops.ADD, 0)), full_wave=True)).end(qa).barrier()
+  wk1, wk2, q3 = UOp.range(8, 7), UOp.range(8, 8), UOp.range(nq, 9)
+  rms = ((lr := lds_r.after(b1))[nq, wk1].load().reduce(wk1, arg=(Ops.ADD, 0)) * df.reciprocal() + norm_eps).rsqrt()
+  sc = (st0 := st_lds.after(b1))[q3, n.valid(t0)].store(lr[q3, wk2].load().reduce(wk2, arg=(Ops.ADD, 0)) * rms * is_n.where(df.rsqrt(), 1.0)).end(q3)
+  pass1 = UOp.group(st0[nq, n.valid(t0)].store(rms), sc).barrier().end(n)
+  qs, nm, ne, nw = UOp.range(nq, 10), UOp.range(ns, 11), UOp.range(ns, 12), UOp.range(ns, 13)
+  m_q = (st1 := st_lds.after(pass1))[qs, nm].load().reduce(nm, arg=(Ops.MAX, 0))
+  s_q = _fast_exp2((st1[qs, ne].load() - m_q) * LOG2E).reduce(ne, arg=(Ops.ADD, 0))
+  c_qn = _fast_exp2((st1[qs, nw].load() - m_q) * LOG2E) * s_q.reciprocal() * is_n.where(st1[nq, nw].load(), 1.0)
+  sm_done = coeff_lds.after(pass1)[qs, nw.valid(t0)].store(c_qn).end(nw, qs).barrier()
+  it2, q4, n2, ko = UOp.range(n_it, 14), UOp.range(nq, 15), UOp.range(ns, 16), UOp.range(4, 20, AxisType.UPCAST)
+  ok2, d0_2 = (i4_2 := tid + it2 * 256) < n_v4, i4_2.minimum(n_v4 - 1) * 4
+  val = (coeff_lds.after(sm_done)[q4, n2].load() * xs[tok, n2, d0_2 + ko].load()).reduce(n2, arg=(Ops.ADD, 0))
+  return out[tok, q4, (d0_2 + ko).valid(ok2)].store(val).end(ko, q4, it2, lane, wave, tok).sink(arg=KernelInfo(name="attn_res_mix", opts_to_apply=()))
