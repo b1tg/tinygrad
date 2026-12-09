@@ -1461,3 +1461,18 @@ def _rel_q_prep_kernel(out_q:UOp, q:UOp, q_clip:UOp, start_pos:UOp, H:UOp, D:UOp
   sc = qk_clip * ss.sqrt().maximum(qk_clip).reciprocal() * ls
   return out_q[b, h, 0, lane + u2 * 32].store((_qv(u2) * sc).cast(dtypes.half)).end(u2, lane, bh).sink(
     arg=KernelInfo(name="rel_q_prep", opts_to_apply=()))
+def _rmsnorm_kernel(out:UOp, x:UOp, w:UOp, D:UOp, eps:UOp, round_w:UOp, x_stride:UOp, x_off:UOp) -> UOp:
+  tok, wave, lane = UOp.range(out.shape[0], 0, AxisType.GLOBAL), UOp.range(8, 1, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
+  tid, n_v4, xr = wave * 32 + lane, D // 4, tok * x_stride + x_off
+  n_it, it, u = (n_v4 + 255) // 256, UOp.range((n_v4 + 255) // 256, 2), UOp.range(4, 10, AxisType.UPCAST)
+  ok, d0 = (i4 := tid + it * 256) < n_v4, i4.minimum(n_v4 - 1) * 4
+  xv = x[xr, d0 + u].load()
+  lds = UOp.alloc((8,), dtypes.float32, addrspace=AddrSpace.LOCAL)
+  b1 = lds[wave.valid(lane.eq(0))].store(warp_reduce(ok.where(xv * xv, 0.0).reduce(u, it, arg=(Ops.ADD, 0)), full_wave=True)).barrier()
+  wk, it2, u2 = UOp.range(8, 3), UOp.range(n_it, 4), UOp.range(4, 11, AxisType.UPCAST)
+  rms = (lds.after(b1)[wk].load().reduce(wk, arg=(Ops.ADD, 0)) * D.cast(dtypes.float32).reciprocal() + eps).rsqrt()
+  ok2, d0_2 = (i4_2 := tid + it2 * 256) < n_v4, i4_2.minimum(n_v4 - 1) * 4
+  w0 = w[d0_2 + u2].load()
+  wv = round_w.eq(1).where(w0.cast(dtypes.half).float(), w0)
+  return out[tok, (d0_2 + u2).valid(ok2)].store(x[xr, d0_2 + u2].load() * rms * wv).end(u2, it2, lane, wave, tok).sink(
+    arg=KernelInfo(name="rmsnorm", opts_to_apply=()))

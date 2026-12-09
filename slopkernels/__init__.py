@@ -363,6 +363,10 @@ def _b_rel_q_prep() -> UOp:
   qc, lf, la = _t("qk_clip", 0.0, 1e6, dtypes.float32), _t("log_floor", 1.0, 1e6, dtypes.float32), _t("log_alpha", 0.0, 10.0, dtypes.float32)
   return _amd._rel_q_prep_kernel(_p(0, (B, H, 1, D), "f16"), _p(1, (B, H, D), "f32"), _p(2, (H, D), "f32"),
                                  _v(3, "start_pos"), H, D, qc, lf, la, _t("is_win", 0, 1), _t("round_w", 0, 1))
+def _b_rmsnorm() -> UOp:
+  tok, D, xs = _t("tokens"), _t("D", 4), _t("x_stride", 1, 64)
+  return _amd._rmsnorm_kernel(_p(0, (tok, D), "f32"), _p(1, (tok * xs, D), "f32"), _p(2, (D,), "f32"),
+                              D, _t("eps", 0.0, 1.0, dtypes.float32), _t("round_w", 0, 1), xs, _t("x_off", 0, 63))
 
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
@@ -379,6 +383,7 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "amd_moe_topk": _b_moe_topk,
   "amd_rel_kv_cache": _b_rel_kv_cache,
   "amd_rel_q_prep": _b_rel_q_prep,
+  "amd_rmsnorm": _b_rmsnorm,
 }
 
 def _emit(name:str, fn:Callable[[], UOp]) -> tuple[pathlib.Path, str]:
