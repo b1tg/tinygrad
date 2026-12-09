@@ -240,6 +240,15 @@ class TestSlopKernelsUIR(unittest.TestCase):
       ar.weight, x = (w.cast(dtypes.float16) if lazy else w), _rt(rng.normal(0, 0.5, (1, T, N, 128)).astype(np.float32))
       with Context(SLOP=0): ref = ar.mix(x).numpy()
       with Context(SLOP=1): np.testing.assert_allclose(ar.mix(x).numpy(), ref, rtol=2e-3, atol=2e-3)
+  def test_exact_argmax(self):
+    dev, _ = self._require_amd()
+    from tinygrad.llm.model import _run_kernel
+    rng = np.random.default_rng(37)
+    for V in (17, 65537):
+      x = rng.normal(0, 5.0, (2, V)).astype(np.float32)
+      if V > 100: x[1, 42] = x[1, V - 7] = 100.0
+      got = _run_kernel("amd_argmax", (2, 1), dev, _rt(x), dtype=dtypes.int32, batch=2, vocab=V)
+      assert got is not None and np.array_equal(got.numpy(), x.argmax(-1, keepdims=True))
 
   def test_multi_gpu_tp(self):
     if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required for 2-GPU TP")

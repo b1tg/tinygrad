@@ -330,6 +330,9 @@ def _b_attn_res() -> UOp:
   tok, ns, nq, f = _t("tokens"), _t("n_streams", 1, 16), _t("n_queries", 1, 16), _t("features", 4)
   return _amd._attn_res_mix_kernel(_p(0, (tok, nq, f), "f32"), _p(1, (tok, ns, f), "f32"), _p(2, (nq, f), "f32"),
                                    ns, nq, f, _t("normed", 0, 1), _t("round_w", 0, 1), _t("norm_eps", 0.0, 1.0, dtypes.float32))
+def _b_argmax() -> UOp:
+  ba, vo = _t("batch", 1, 64), _t("vocab", 1)
+  return _amd._argmax_kernel(_p(0, (ba, 1), "i32"), _p(1, (ba, vo), "f32"), vo)
 
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
@@ -340,6 +343,7 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "amd_hc_coeffs": _b_hc,
   "amd_gated_delta": _b_gd,
   "amd_attn_res_mix": _b_attn_res,
+  "amd_argmax": _b_argmax,
 }
 
 def _emit(name:str, fn:Callable[[], UOp]) -> tuple[pathlib.Path, str]:

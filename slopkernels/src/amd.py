@@ -1323,3 +1323,19 @@ def _attn_res_mix_kernel(out:UOp, xs:UOp, w:UOp, ns:UOp, nq:UOp, f:UOp, normed:U
   ok2, d0_2 = (i4_2 := tid + it2 * 256) < n_v4, i4_2.minimum(n_v4 - 1) * 4
   val = (coeff_lds.after(sm_done)[q4, n2].load() * xs[tok, n2, d0_2 + ko].load()).reduce(n2, arg=(Ops.ADD, 0))
   return out[tok, q4, (d0_2 + ko).valid(ok2)].store(val).end(ko, q4, it2, lane, wave, tok).sink(arg=KernelInfo(name="attn_res_mix", opts_to_apply=()))
+def _argmax_kernel(out:UOp, x:UOp, vocab:UOp, nt:int=512) -> UOp:
+  b, tid, it = UOp.range(x.shape[0], 0, AxisType.GLOBAL), UOp.range(nt, 1, AxisType.LOCAL), UOp.range((vocab + nt - 1) // nt, 2)
+  bv, bi = _reg((1,), -math.inf), UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+  bi = bi.after(bi[0].store(vocab.cast(dtypes.int32)))
+  ok, cv, ci, i32 = (idx := it * nt + tid) < vocab, bv.after(it)[0].load(), bi.after(it)[0].load(), idx.cast(dtypes.int32)
+  xv = ok.where(x[b, idx.minimum(vocab - 1)].load(), -math.inf)
+  t = ok & ((xv > cv) | (xv.eq(cv) & (i32 < ci)))
+  upd = UOp.group(bv[0].store(t.where(xv, cv)), bi[0].store(t.where(i32, ci))).end(it)
+  lds_v, lds_i = UOp.alloc((nt,), dtypes.float32, addrspace=AddrSpace.LOCAL), UOp.alloc((nt,), dtypes.int32, addrspace=AddrSpace.LOCAL)
+  b1 = UOp.group(lds_v[tid].store(bv.after(upd)[0].load()), lds_i[tid].store(bi.after(upd)[0].load())).barrier()
+  bv2, bi2, k = bv.after(b1), bi.after(b1), UOp.range(nt, 3)
+  lv, li, cv2, ci2 = lds_v.after(b1)[k].load(), lds_i.after(b1)[k].load(), bv2.after(k)[0].load(), bi2.after(k)[0].load()
+  tk = (lv > cv2) | (lv.eq(cv2) & (li < ci2))
+  done = UOp.group(bv2[0].store(tk.where(lv, cv2)), bi2[0].store(tk.where(li, ci2))).end(k)
+  return out[b.valid(tid.eq(0)), UOp.const(0, dtypes.weakint)].store(bi2.after(done)[0].load()).end(tid, b).sink(
+    arg=KernelInfo(name="argmax", opts_to_apply=()))

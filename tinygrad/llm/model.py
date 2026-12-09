@@ -46,12 +46,12 @@ def _get_kernel(name:str, **params:int|float) -> UOp|None:
   return None if (u := _load_kernel(name)) is None else u.specialize(**params)
 
 def _run_kernel(name:str, out_shape:tuple[int, ...], device:str|tuple[str, ...]|None,
-                *args:Tensor|UOp, axis:int|None=None, **params:int|float) -> Tensor|None:
+                *args:Tensor|UOp, axis:int|None=None, dtype=dtypes.float32, **params:int|float) -> Tensor|None:
   if (kern := _get_kernel(name, **params)) is None: return None
   if kern.op is Ops.SINK and kern.arg is None:
     kern = kern.substitute({b: b.replace(src=b.src[:1] + UOp.device_range_src(device), arg=replace(b.arg, device=device))
                             for b in kern.toposort() if b.op is Ops.ALLOC and b.arg.device is None})
-  out, used = UOp.alloc(out_shape, dtypes.float32, device=device, axis=axis), {p.arg.slot for p in kern.toposort() if p.op is Ops.PARAM}
+  out, used = UOp.alloc(out_shape, dtype, device=device, axis=axis), {p.arg.slot for p in kern.toposort() if p.op is Ops.PARAM}
   return Tensor(out.after(kern.call(out, *(UOp.const(0) if i not in used else a.uop if isinstance(a, Tensor) else a for i, a in enumerate(args, 1)))))
 
 @functools.cache
@@ -1335,7 +1335,12 @@ class Transformer:
     # only run the output projection on the last token
     x = self.output_norm(x if hiddens is not None else x[:, -1:])
     logits = tempered_logits((self.output(x[:, -1:])[:, -1] if draft_probs is None else self.output(x)).to(tokens.device), temperature, self.config)
-    out = _gumbel(logits).argmax(-1, keepdim=True) if draft_probs is None else _verify_draft(logits, draft_probs, tokens, temperature)
+    if draft_probs is None:
+      g = _gumbel(logits)
+      if (out := _run_kernel("amd_argmax", (int(g.shape[0]), 1), g.device, g.contiguous(), dtype=dtypes.int32, batch=int(g.shape[0]),
+                             vocab=int(g.shape[1])) if _amd_target(g.device) is not None and g.dtype == dtypes.float32 and g.uop.axis is None
+          and g.ndim == 2 and isinstance(g.numel(), int) else None) is None: out = g.argmax(-1, keepdim=True)
+    else: out = _verify_draft(logits, draft_probs, tokens, temperature)
     if hiddens is not None: Tensor.realize(out, *self.dflash.cache_ctx(hiddens + [x], start_pos))
     return out
 
