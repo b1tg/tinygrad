@@ -348,6 +348,10 @@ def _b_loop_ctrl() -> UOp:
   k2 = _amd._loop_ctrl_blend_kernel(p_o, _p(1, (tok, hq, D), "f32"), _p(2, (tok, 4, D), "f32"), _p(3, (tok, R), "f32"),
                                     _p(4, (D, R), "f32"), _p(5, (D, R), "f32"), R, D, hi, mi, rw)
   return UOp.sink(k2.call(p_o, p_h, p_m, zb.after(k1.call(zb, p_h, p_m, p_wd)), p_wf, p_wg))
+def _b_moe_topk() -> UOp:
+  tok, E, K = _t("tokens"), _t("E", 1, 512), _t("K", 1, 16)
+  g, hb, nt, sc = _t("gating", 1, 4), _t("has_bias", 0, 1), _t("norm_topk", 0, 1), _t("scale", 0.0, 100.0, dtypes.float32)
+  return _amd._moe_topk_kernel(_p(0, (tok, K), "f32"), _p(1, (tok, K), "i32"), _p(2, (tok, E), "f32"), _p(3, (E,), "f32"), E, K, g, hb, nt, sc)
 
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
@@ -361,6 +365,7 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "amd_argmax": _b_argmax,
   "amd_ring_conv": _b_ring_conv,
   "amd_loop_ctrl": _b_loop_ctrl,
+  "amd_moe_topk": _b_moe_topk,
 }
 
 def _emit(name:str, fn:Callable[[], UOp]) -> tuple[pathlib.Path, str]:

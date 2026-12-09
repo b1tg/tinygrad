@@ -657,24 +657,39 @@ class FFNBlock:
       # fast path: without selection bias, normalized SOFTMAX is equivalent to SOFTMAX_WEIGHT
       if gating == ExpertGating.SOFTMAX and bias is None and normalize_topk:
         gating, normalize_topk = ExpertGating.SOFTMAX_WEIGHT, False
-      if   gating == ExpertGating.SOFTMAX_WEIGHT: scores = logits
-      elif gating == ExpertGating.SOFTMAX:        scores = logits.softmax(-1)
-      elif gating == ExpertGating.SIGMOID:        scores = logits.sigmoid()
-      elif gating == ExpertGating.SQRT_SOFTPLUS:  scores = logits.softplus().sqrt()
+      tk_out: Tensor|None = None
+      if (_amd_target(logits.device) is not None and self.config.expert_group_count <= 1 and not hasattr(self, 'ffn_gate_tid2eid')
+          and logits.uop.axis is None and (bias is None or bias.uop.axis is None)
+          and (E := int(logits.shape[-1])) <= 512 and (K := self.config.num_experts_per_tok) <= 16):
+        lp = logits.float().pad_to(logits.max_shape)
+        tok = int(prod(lp.shape[:-1]))
+        sel_u = UOp.alloc((tok, K), dtypes.int32, device=logits.device)
+        tk_out = _run_kernel("amd_moe_topk", (tok, K), logits.device, sel_u, lp.reshape(tok, E).contiguous(),
+                             UOp.const(0) if bias is None else bias.float().contiguous(),
+                             tokens=tok, E=E, K=K, gating=int(gating), has_bias=int(bias is not None),
+                             norm_topk=int(normalize_topk), scale=float(self.config.routed_scaling_factor))
+      if tk_out is not None:
+        probs = tk_out.reshape(*lp.shape[:-1], K).shrink_to(*logits.shape[:-1], K)
+        sel = Tensor(sel_u.after(tk_out.uop)).reshape(*lp.shape[:-1], K).shrink_to(*logits.shape[:-1], K)
+      else:
+        if   gating == ExpertGating.SOFTMAX_WEIGHT: scores = logits
+        elif gating == ExpertGating.SOFTMAX:        scores = logits.softmax(-1)
+        elif gating == ExpertGating.SIGMOID:        scores = logits.sigmoid()
+        elif gating == ExpertGating.SQRT_SOFTPLUS:  scores = logits.softplus().sqrt()
 
-      route_scores = scores if bias is None else scores + bias
-      if self.config.expert_group_count > 1:
-        groups = route_scores.unflatten(-1, (self.config.expert_group_count, -1))
-        gscore = groups.topk(1 if bias is None else 2)[0].sum(-1)
-        keep = topk_mask(gscore, self.config.expert_group_used)
-        route_scores = keep.unsqueeze(-1).where(groups, -math.inf).flatten(-2)
-      _, sel = pairwise_topk(route_scores, self.config.num_experts_per_tok)
-      if hasattr(self, 'ffn_gate_tid2eid'): sel = self.ffn_gate_tid2eid["weight"][unwrap(tokens)]
-      probs = scores.gather(-1, sel)
-      # SOFTMAX_WEIGHT applies softmax after top-k selection
-      if gating == ExpertGating.SOFTMAX_WEIGHT: probs = probs.softmax(-1)
-      if normalize_topk: probs = probs / probs.sum(axis=-1, keepdim=True)
-      probs = probs * self.config.routed_scaling_factor
+        route_scores = scores if bias is None else scores + bias
+        if self.config.expert_group_count > 1:
+          groups = route_scores.unflatten(-1, (self.config.expert_group_count, -1))
+          gscore = groups.topk(1 if bias is None else 2)[0].sum(-1)
+          keep = topk_mask(gscore, self.config.expert_group_used)
+          route_scores = keep.unsqueeze(-1).where(groups, -math.inf).flatten(-2)
+        _, sel = pairwise_topk(route_scores, self.config.num_experts_per_tok)
+        if hasattr(self, 'ffn_gate_tid2eid'): sel = self.ffn_gate_tid2eid["weight"][unwrap(tokens)]
+        probs = scores.gather(-1, sel)
+        # SOFTMAX_WEIGHT applies softmax after top-k selection
+        if gating == ExpertGating.SOFTMAX_WEIGHT: probs = probs.softmax(-1)
+        if normalize_topk: probs = probs / probs.sum(axis=-1, keepdim=True)
+        probs = probs * self.config.routed_scaling_factor
       gate, up = self.ffn_gate_up_exps(sel, h).chunk(2, -1) if self.config.expert_gate_up else (self.ffn_gate_exps(sel, h), self.ffn_up_exps(sel, h))
       x_down = self.ffn_down_exps(sel, gated_activation(gate, up, self.config).contiguous())  # ([ndev,] B, T, k, D)
       out = (x_down * probs.unsqueeze(-1)).sum(axis=-2)  # ([ndev,] B, T, D)
