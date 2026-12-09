@@ -223,6 +223,24 @@ class TestSlopKernelsUIR(unittest.TestCase):
 
   def test_exact_flash_decode_rel_prefill(self): self._check_flash_decode_rel(504, 300, 300, 64, 3, 2, 2, 512, 16)
 
+  def test_exact_rel_bias(self):
+    dev, _ = self._require_amd()
+    from tinygrad.llm.model import _run_kernel, clip_norm
+    rng = np.random.default_rng(49)
+    for T, is_win, lazy in ((1, 0, True), (4, 1, False), (16, 0, True)):
+      B, H, E, R, sp = 1, 24, 256, 16, 128
+      rq_np = rng.normal(0, 0.5, (B, T, H, R)).astype(np.float32)
+      rc_np, rb_np = rng.normal(0, 0.5, (H, R)).astype(np.float32), rng.normal(0, 0.5, (E, R)).astype(np.float32)
+      rq, rc, rb = _rt(rq_np), _rt(rc_np), _rt(rb_np)
+      rc_e, rb_e = (rc.cast(dtypes.half), rb.cast(dtypes.half)) if lazy else (rc, rb)
+      ls = (np.ones((1, T, 1, 1), np.float32) if is_win else
+            (1.0 + 0.5 * np.log(np.maximum(1.0, (sp + 1.0 + np.arange(T)) / 32.0))).astype(np.float32).reshape(1, T, 1, 1))
+      ref = (clip_norm(rq * rc_e, 5.0) * Tensor(ls) @ rb_e.T).transpose(1, 2).numpy()
+      got = _run_kernel("amd_rel_bias", (B, H, T, E), dev, rq, rc, rb, UOp.const(sp), B=B, T=T, H=H, E=E, R=R,
+                        rel_clip=5.0, log_floor=32.0, log_alpha=0.5, is_win=is_win, round_c=int(lazy), round_b=int(lazy))
+      assert got is not None
+      np.testing.assert_allclose(got.numpy(), ref, rtol=3e-3, atol=3e-3)
+
   def test_multi_gpu_tp(self):
     if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required for 2-GPU TP")
     devs, rng = ("AMD:0", "AMD:1"), np.random.default_rng(31)

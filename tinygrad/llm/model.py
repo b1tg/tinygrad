@@ -869,8 +869,18 @@ class RelAttentionBlock(TransformerBlock):
     v = self._conv(self.attn_v_conv, self.attn_v(xv), None if window else self.attn_v_conv_proj(xv)).reshape(B, T, cfg.n_kv_heads, -1)
     q, k, v = clip_norm(q, ra.qk_clip) * log_scale, clip_norm(k, ra.qk_clip), v.rmsnorm(eps=cfg.norm_eps)
     kv = _cache_prefix(ckv:=_update_cache(self.cache_kv.transpose(0, 1), Tensor.stack(k, v, dim=1).transpose(2, 3), start_pos, 3), start_pos, T, 3)
-    rel_q = clip_norm(self.attn_rel(xq).reshape(B, T, H, -1).float() * self.attn_rel_clip["weight"], ra.rel_clip) * log_scale
-    rel = (rel_q @ self.attn_rel_bias["weight"].T).transpose(1, 2)  # (B, H, T, E)
+    rel_lin, rc_w, rb_w = self.attn_rel(xq).reshape(B, T, H, -1).float(), self.attn_rel_clip["weight"], self.attn_rel_bias["weight"]
+    R, E, sp, T_pad, rel = int(rel_lin.shape[-1]), int(rb_w.shape[0]), start_pos[0], int(rel_lin.max_shape[1]), None
+    if ((target := _amd_target(x.device)) and target[0] >= 11 and isinstance(B, int) and B <= 64 and T_pad <= 64 and H <= 64 and R <= 32
+        and E <= 65536 and all(t.uop.axis is None for t in (rel_lin, rc_w, rb_w))):
+      rw_c, rw_b = (int((u:=w.uop).op is Ops.CAST and u.dtype == dtypes.half and u.src[0].dtype == dtypes.float
+                        and u.src[0].contiguous_view() is not None) for w in (rc_w, rb_w))
+      if (rw_c or rc_w.dtype == dtypes.float) and (rw_b or rb_w.dtype == dtypes.float) and (rel := _run_kernel("amd_rel_bias", (B, H, T_pad, E),
+          x.device, rel_lin.pad_to((B, T_pad, H, R)).contiguous(), (Tensor(rc_w.uop.src[0]) if rw_c else rc_w).contiguous(),
+          (Tensor(rb_w.uop.src[0]) if rw_b else rb_w).contiguous(), sp if isinstance(sp, UOp) else UOp.const(int(sp)), B=B, T=T_pad, H=H, E=E, R=R,
+          rel_clip=float(ra.rel_clip), log_floor=float(ra.log_scale_floor), log_alpha=float(ra.log_scale_alpha), is_win=int(bool(window)),
+          round_c=rw_c, round_b=rw_b)) is not None: rel = rel.shrink_to(B, H, T, E)
+    if rel is None: rel = (clip_norm(rel_lin * rc_w, ra.rel_clip) * log_scale @ rb_w.T).transpose(1, 2)  # (B, H, T, E)
     dist = (pos.reshape(T, 1) - Tensor.arange(kv.shape[3])).clamp(0, rel.shape[-1])
     bias = rel.pad((0, 1)).contiguous().gather(-1, dist.expand(B, H, T, -1).cast(dtypes.int32))
     if (mask:=_causal_mask(x, start_pos, window)) is not None: bias = bias + mask

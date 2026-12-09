@@ -1296,3 +1296,40 @@ def _hc_coeffs_kernel(out:UOp, mix:UOp, flat:UOp, base:UOp, scale:UOp, count:int
   c = reg.after(reg[0].store(cv * ((it % 2).eq(0).where(colsum(cv), rowsum(cv)) + eps).reciprocal()).end(it))[0].load()
   return out[token, is_comb.where(lane + 8, lane - 16).valid(wave.eq(0) & (lane < 24))].store(is_comb.where(c, prepost)).end(lane, wave, token).sink(
     arg=KernelInfo(name="hc_coeffs", opts_to_apply=()))
+
+def _rel_bias_kernel(out:UOp, rel_q:UOp, rel_clip_w:UOp, rel_bias_w:UOp, start_pos:UOp, T:UOp, H:UOp, E:UOp, R:UOp,
+                     rel_clip:UOp, log_floor:UOp, log_alpha:UOp, is_win:UOp, round_c:UOp, round_b:UOp) -> UOp:
+  pos = _unbind(start_pos)
+  bt, ue, bh = ((T >= 8) & (T % 4).eq(0)).where(4, 1), (T >= 4).where(4, 2), (H % 2).eq(0).where(2, 1)
+  ew, h_per = 32 * ue, H // bh
+  b, tb, hb = UOp.range(out.shape[0], 0, AxisType.GLOBAL), UOp.range(T // bt, 7, AxisType.GLOBAL), UOp.range(bh, 9, AxisType.GLOBAL)
+  eb, wave, lane = UOp.range((E + ew - 1) // ew, 1, AxisType.GLOBAL), UOp.range(4, 2, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
+  tid, r_pad = wave * 32 + lane, R + (1 - (R % 2))
+  rq_lds = UOp.alloc((bt, h_per, R), dtypes.float32, addrspace=AddrSpace.LOCAL)
+  rb_lds = UOp.alloc((ew, r_pad), dtypes.float32, addrspace=AddrSpace.LOCAL)
+  th_it = UOp.range((bt * h_per + 3) // 4, 3)
+  th_i, ok_r, rs = th_it * 4 + wave, lane < R, lane.minimum(R - 1)
+  ok_th, th_s = th_i < bt * h_per, th_i.minimum(bt * h_per - 1)
+  ti_l, hl_l = th_s // h_per, th_s % h_per
+  h_g, t_l = hb * h_per + hl_l, tb * bt + ti_l
+  c0 = rel_clip_w[h_g, rs].load()
+  v = rel_q[b, t_l, h_g, rs].load() * round_c.eq(1).where(c0.cast(dtypes.half).float(), c0)
+  ss = warp_reduce(ok_r.where(v * v, 0.0), full_wave=True, dpp=True)
+  ls = is_win.eq(1).where(1.0, 1.0 + log_alpha * _fast_log2(((pos + t_l + 1).cast(dtypes.float32) * log_floor.reciprocal()).maximum(1.0))
+                          * math.log(2.0))
+  sc = rel_clip * ss.sqrt().maximum(rel_clip).reciprocal() * ls
+  rq_st = rq_lds[ti_l, hl_l, rs.valid(ok_th & ok_r)].store(v * sc).end(th_it)
+  b_it = UOp.range((ew * R + 127) // 128, 4)
+  idx = b_it * 128 + tid
+  ok_b, idxs = idx < ew * R, idx.minimum(ew * R - 1)
+  el, rl = idxs // R, idxs % R
+  b0_v = rel_bias_w[(eb * ew + el).minimum(E - 1), rl].load()
+  rb_st = rb_lds[el, rl.valid(ok_b)].store(round_b.eq(1).where(b0_v.cast(dtypes.half).float(), b0_v)).end(b_it)
+  b0 = UOp.group(rq_st, rb_st).barrier()
+  o_it = UOp.range((bt * h_per + 11) // 12, 5)
+  hu, eu, rd = UOp.range(3, 10, AxisType.UPCAST), UOp.range(ue, 8, AxisType.UPCAST), UOp.range(R, 6)
+  oi = (o_it * 4 + wave) * 3 + hu
+  ois, e = oi.minimum(bt * h_per - 1), eb * ew + eu * 32 + lane
+  acc = (rq_lds.after(b0)[ois // h_per, ois % h_per, rd].load() * rb_lds.after(b0)[eu * 32 + lane, rd].load()).reduce(rd, arg=(Ops.ADD, 0))
+  return out[b, hb * h_per + ois % h_per, tb * bt + ois // h_per, e.valid((oi < bt * h_per) & (e < E))].store(acc).end(
+    eu, hu, o_it, lane, wave, eb, hb, tb, b).sink(arg=KernelInfo(name="rel_bias", opts_to_apply=()))
