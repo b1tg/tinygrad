@@ -1352,3 +1352,37 @@ def _ring_conv_kernel(out:UOp, x:UOp, state:UOp, w:UOp, taps:UOp, start_pos:UOp,
   inv_sc = ((UOp.const(1, dtypes.weakint) + has_taps) * K + 1).cast(dtypes.float32).rsqrt()
   return out[b, 0, c0.valid(ok)].store((xv + (sv * wk).reduce(k, arg=(Ops.ADD, 0))) * inv_sc).end(tid, wg, b).sink(
     arg=KernelInfo(name="ring_conv", opts_to_apply=()))
+def _loop_ctrl_down_kernel(z:UOp, h:UOp, m:UOp, wd:UOp, D:UOp, h_idx:UOp, m_idx:UOp, round_w:UOp) -> UOp:
+  tok, r = UOp.range(z.shape[0], 0, AxisType.GLOBAL), UOp.range(z.shape[1], 1, AxisType.GLOBAL)
+  wave, lane = UOp.range(8, 2, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
+  tid, n_v4 = wave * 32 + lane, D // 4
+  acc, it, u = _reg((4,), 0.0), UOp.range((n_v4 + 255) // 256, 3), UOp.range(4, 10, AxisType.UPCAST)
+  ok, d0 = (i4 := tid + it * 256) < n_v4, i4.minimum(n_v4 - 1) * 4
+  hv, mv = h[tok, h_idx, d0 + u].load(), m[tok, m_idx, d0 + u].load()
+  wh0, wm0 = wd[r, d0 + u].load(), wd[r, D + d0 + u].load()
+  wh, wm = round_w.eq(1).where(wh0.cast(dtypes.half).float(), wh0), round_w.eq(1).where(wm0.cast(dtypes.half).float(), wm0)
+  vals = (hv * hv, mv * mv, hv * wh, mv * wm)
+  p_done = UOp.group(*(acc[j].store(acc.after(it)[j].load() + ok.where(vals[j], 0.0).reduce(u, arg=(Ops.ADD, 0))) for j in range(4))).end(it)
+  lds, jr = UOp.alloc((4, 8), dtypes.float32, addrspace=AddrSpace.LOCAL), UOp.range(4, 4)
+  b1 = lds[jr, wave.valid(lane.eq(0))].store(warp_reduce(acc.after(p_done)[jr].load(), full_wave=True)).end(jr).barrier()
+  wk, inv_d = UOp.range(8, 5), D.cast(dtypes.float32).reciprocal()
+  s = [lds.after(b1)[j, wk].load().reduce(wk, arg=(Ops.ADD, 0)) for j in range(4)]
+  zv = s[2] * (s[0] * inv_d + 1e-6).rsqrt() + s[3] * (s[1] * inv_d + 1e-6).rsqrt()
+  return z[tok, r.valid(tid.eq(0))].store(zv).end(lane, wave, r, tok).sink(arg=KernelInfo(name="loop_ctrl_down", opts_to_apply=()))
+
+def _loop_ctrl_blend_kernel(out:UOp, h:UOp, m:UOp, z:UOp, wf:UOp, wg:UOp, R:UOp, D:UOp, h_idx:UOp, m_idx:UOp, round_w:UOp) -> UOp:
+  wr = 4
+  tok, rb = UOp.range(out.shape[0], 0, AxisType.GLOBAL), UOp.range((D + wr - 1) // wr, 1, AxisType.GLOBAL)
+  w_row, lane = UOp.range(wr, 2, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
+  ok, d, n_it = (d0 := rb * wr + w_row) < D, d0.minimum(D - 1), (R + 31) // 32
+  it1, it2 = UOp.range(n_it, 3), UOp.range(n_it, 4)
+  k1, k2 = it1 * 32 + lane, it2 * 32 + lane
+  ok1, ks1, ok2, ks2 = k1 < R, k1.minimum(R - 1), k2 < R, k2.minimum(R - 1)
+  wf0, wg0 = wf[d, ks1].load(), wg[d, ks2].load()
+  df = warp_reduce(ok1.where(z[tok, ks1].load() * round_w.eq(1).where(wf0.cast(dtypes.half).float(), wf0), 0.0).reduce(it1, arg=(Ops.ADD, 0)),
+                   full_wave=True)
+  dg = warp_reduce(ok2.where(z[tok, ks2].load() * round_w.eq(1).where(wg0.cast(dtypes.half).float(), wg0), 0.0).reduce(it2, arg=(Ops.ADD, 0)),
+                   full_wave=True)
+  def _tanh(v:UOp) -> UOp: return 2.0 * (1.0 + _fast_exp2((v * -2.0).minimum(80.0) * LOG2E)).reciprocal() - 1.0
+  val = h[tok, h_idx, d].load() * (1.0 - _tanh(df)) + m[tok, m_idx, d].load() * _tanh(dg)
+  return out[tok, d0.valid(ok & lane.eq(0))].store(val).end(lane, w_row, rb, tok).sink(arg=KernelInfo(name="loop_ctrl_blend", opts_to_apply=()))

@@ -337,6 +337,17 @@ def _b_ring_conv() -> UOp:
   B, R, C, K, H, ht, rw = _t("B", 1, 64), _t("R", 1, 512), _t("C", 1), _t("K", 1, 16), _t("H", 1, 256), _t("has_taps", 0, 1), _t("round_w", 0, 1)
   return _amd._ring_conv_kernel(_p(0, (B, 1, C), "f32"), _p(1, (B, 1, C), "f32"), _p(2, (B, R, C), "f32"), _p(3, (C, K), "f32"),
                                 _p(4, (B, 1, H, K), "f32"), _v(5, "start_pos"), R, C, K, H, ht, rw)
+def _b_loop_ctrl() -> UOp:
+  tok, D, R, rw = _t("tokens"), _t("D", 4), _t("R", 1, 256), _t("round_w", 0, 1)
+  hq, hi, mi = _t("hq", 1, 4), _t("h_idx", 0, 3), _t("m_idx", 0, 3)
+  p_o, p_h, p_m, p_wd, p_wf, p_wg = (_p(0, (tok, D), "f32"), _p(1, (tok, hq, D), "f32"), _p(2, (tok, 4, D), "f32"),
+                                     _p(3, (R, 2 * D), "f32"), _p(4, (D, R), "f32"), _p(5, (D, R), "f32"))
+  zb = UOp.alloc((tok, R), dtypes.float32, slot=0)
+  k1 = _amd._loop_ctrl_down_kernel(_p(0, (tok, R), "f32"), _p(1, (tok, hq, D), "f32"), _p(2, (tok, 4, D), "f32"),
+                                   _p(3, (R, 2 * D), "f32"), D, hi, mi, rw)
+  k2 = _amd._loop_ctrl_blend_kernel(p_o, _p(1, (tok, hq, D), "f32"), _p(2, (tok, 4, D), "f32"), _p(3, (tok, R), "f32"),
+                                    _p(4, (D, R), "f32"), _p(5, (D, R), "f32"), R, D, hi, mi, rw)
+  return UOp.sink(k2.call(p_o, p_h, p_m, zb.after(k1.call(zb, p_h, p_m, p_wd)), p_wf, p_wg))
 
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
@@ -349,6 +360,7 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "amd_attn_res_mix": _b_attn_res,
   "amd_argmax": _b_argmax,
   "amd_ring_conv": _b_ring_conv,
+  "amd_loop_ctrl": _b_loop_ctrl,
 }
 
 def _emit(name:str, fn:Callable[[], UOp]) -> tuple[pathlib.Path, str]:

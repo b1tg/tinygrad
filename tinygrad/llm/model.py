@@ -591,9 +591,20 @@ class LoopCtrl:
   def __init__(self, config:TransformerConfig):
     D, R, self.msg_query = config.dim, unwrap(config.loop).gate_rank, AttentionResidual(config, queries=4)
     self.down, self.gain, self.forget = ({n: Linear(i, o, bias=False) for n in ("q", "k", "v", "ffn")} for i, o in ((2*D, R), (R, D), (R, D)))
-  def __call__(self, prev_pass:Tensor, h:Tensor, n:str) -> Tensor:
-    i = ("q", "k", "v", "ffn").index(n)
-    m, h = self.msg_query.mix(prev_pass)[:, :, i], h if h.ndim == 3 else h[:, :, i]  # h: (B, T, D), or (B, T, 3, D) for q, k and v
+  def __call__(self, msg:Tensor, h:Tensor, n:str) -> Tensor:
+    i, ws = ("q", "k", "v", "ffn").index(n), (self.down[n].weight, self.forget[n].weight, self.gain[n].weight)
+    if (_amd_target(h.device) is not None and h.dtype == dtypes.float and msg.dtype == dtypes.float and h.uop.axis is None and msg.uop.axis is None
+        and int(h.shape[-1]) % 4 == 0 and (R := int(ws[0].shape[0])) <= 256 and all(w.uop.axis is None for w in ws)):
+      rws = [int((u := w.uop).op is Ops.CAST and u.dtype == dtypes.half and u.src[0].dtype == dtypes.float and u.src[0].contiguous_view() is not None)
+             for w in ws]
+      if len(set(rws)) == 1:
+        hp, mp = h.pad_to(h.max_shape), msg.pad_to(msg.max_shape)
+        B, Tm, D, hq, hi = int(hp.shape[0]), int(hp.shape[1]), int(hp.shape[-1]), (1 if h.ndim == 3 else int(hp.shape[2])), (0 if h.ndim == 3 else i)
+        w_in = [Tensor(w.uop.src[0]).contiguous() if rw else w.float().contiguous() for w, rw in zip(ws, rws)]
+        if (out := _run_kernel("amd_loop_ctrl", (B*Tm, D), h.device, hp.reshape(B*Tm, hq, D).contiguous(), mp.reshape(B*Tm, 4, D).contiguous(),
+                               *w_in, tokens=B*Tm, D=D, R=R, hq=hq, h_idx=hi, m_idx=i, round_w=rws[0])) is not None:
+          return out.reshape(B, Tm, D).shrink_to(B, h.shape[1], D)
+    m, h = msg[:, :, i], h if h.ndim == 3 else h[:, :, i]  # h: (B, T, D), or (B, T, 3, D) for q, k and v
     z = self.down[n](h.rmsnorm(eps=1e-6).cat(m.rmsnorm(eps=1e-6), dim=-1))
     return h * (1 - self.forget[n](z).tanh()) + m * self.gain[n](z).tanh()
 
@@ -696,8 +707,9 @@ class FFNBlock:
     @function(precompile=True, allow_implicit=True)
     def _run(x:Tensor, start_pos:StartPos, idx_mask:Tensor|None, tokens:Tensor|None, pre:Tensor|None, prev_pass:Tensor|None):
       if hasattr(self, 'ple'): x = x + self.ple(x, start_pos)  # (B, T, hc, D)
-      def attn_in(h): return h if prev_pass is None else Tensor.stack(*(self.loop_ctrl(prev_pass, h, n) for n in "qkv"), dim=2)
-      def ffn_in(h): return h if prev_pass is None else self.loop_ctrl(prev_pass, h, "ffn")
+      msg = None if prev_pass is None else self.loop_ctrl.msg_query.mix(prev_pass)
+      def attn_in(h): return h if msg is None else Tensor.stack(*(self.loop_ctrl(msg, h, n) for n in "qkv"), dim=2)
+      def ffn_in(h): return h if msg is None else self.loop_ctrl(msg, h, "ffn")
       res_attn = res_ffn = lambda xs, sublayer, pre: (xs + (ret:=sublayer(xs))[0], ret[1], pre)
       if self.config.hc is not None: res_attn, res_ffn = self.hc_attn, self.hc_ffn
       elif self.config.attn_res_block_size: res_attn, res_ffn = self.attn_res_score, self.ffn_res_score
