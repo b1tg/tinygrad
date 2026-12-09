@@ -223,6 +223,32 @@ class TestSlopKernelsUIR(unittest.TestCase):
 
   def test_exact_flash_decode_rel_prefill(self): self._check_flash_decode_rel(504, 300, 300, 64, 3, 2, 2, 512, 16)
 
+  def test_exact_rel_prep(self):
+    dev, _ = self._require_amd()
+    from tinygrad.llm.model import _run_kernel, clip_norm
+    rng = np.random.default_rng(45)
+    for T, is_win, rw in ((1, 0, 1), (4, 1, 0), (16, 0, 1)):
+      q_np, qc_np = rng.normal(0, 0.5, (1, T, 4, 64)).astype(np.float32), rng.normal(0, 0.5, (4, 64)).astype(np.float32)
+      q, qc = _rt(q_np), _rt(qc_np)
+      got = _run_kernel("amd_rel_q_prep", (1, 4, T, 64), dev, q, qc, UOp.const(15), dtype=dtypes.half,
+                        B=1, T=T, H=4, D=64, qk_clip=2.0, log_floor=4.0, log_alpha=0.1, is_win=is_win, round_w=rw)
+      ls = (np.ones((1, T, 1, 1), np.float32) if is_win else
+            (1.0 + 0.1 * np.log(np.maximum(1.0, (16.0 + np.arange(T)) / 4.0))).astype(np.float32).reshape(1, T, 1, 1))
+      ref = (clip_norm(q * (qc.cast(dtypes.half).float() if rw else qc), 2.0) * Tensor(ls)).transpose(1, 2).cast(dtypes.half).numpy()
+      assert got is not None
+      np.testing.assert_allclose(got.numpy(), ref, rtol=3e-3, atol=3e-3)
+    for T, Tv in ((1, 1), (8, 5)):
+      k, v = _rt(rng.normal(0, 0.5, (1, T, 2, 64)).astype(np.float32)), _rt(rng.normal(0, 0.5, (1, T, 2, 64)).astype(np.float32))
+      ckv = Tensor.zeros(2, 1, 2, 16, 64, dtype=dtypes.half).clone().realize()
+      d = _run_kernel("amd_rel_kv_cache", (1,), dev, k, v, ckv, UOp.const(7), UOp.const(Tv), B=1, T=T, Hkv=2, N=16, D=64, qk_clip=2.0, norm_eps=1e-6)
+      assert d is not None
+      d.realize()
+      kr = clip_norm(k, 2.0).transpose(1, 2).cast(dtypes.half).numpy()[:, :, :Tv]
+      vr = v.rmsnorm(eps=1e-6).transpose(1, 2).cast(dtypes.half).numpy()[:, :, :Tv]
+      np.testing.assert_allclose(ckv.numpy()[0, :, :, 7:7+Tv], kr, rtol=3e-3, atol=3e-3)
+      np.testing.assert_allclose(ckv.numpy()[1, :, :, 7:7+Tv], vr, rtol=3e-3, atol=3e-3)
+      if Tv < T: np.testing.assert_allclose(ckv.numpy()[:, :, :, 7+Tv:7+T], 0.0)
+
   def test_multi_gpu_tp(self):
     if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required for 2-GPU TP")
     devs, rng = ("AMD:0", "AMD:1"), np.random.default_rng(31)

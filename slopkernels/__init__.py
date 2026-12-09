@@ -323,6 +323,18 @@ def _b_gd() -> UOp:
           _p(6, (ba, hd, vt * 4, K), "f32"))
   return _amd._gated_delta_prefill_kernel(*args, k_blks=kb, alpha_k=ak, start_pos=sp, arch=arch)
 
+def _b_rel_kv_cache() -> UOp:
+  B, T, Hkv, N, D = _t("B", 1, 64), _t("T", 1, 64), _t("Hkv", 1, 256), _t("N", 1), _t("D", 32, 512)
+  qc, neps = _t("qk_clip", 0.0, 1e6, dtypes.float32), _t("norm_eps", 0.0, 1.0, dtypes.float32)
+  return _amd._rel_kv_cache_kernel(_p(0, (1,), "f32"), _p(1, (B, T, Hkv, D), "f32"), _p(2, (B, T, Hkv, D), "f32"),
+                                   _p(3, (2, B, Hkv, N, D), "f16"), _v(4, "start_pos"), _v(5, "t_valid"), T, Hkv, N, D, qc, neps)
+
+def _b_rel_q_prep() -> UOp:
+  B, T, H, D = _t("B", 1, 64), _t("T", 1, 64), _t("H", 1, 256), _t("D", 32, 512)
+  qc, lf, la = _t("qk_clip", 0.0, 1e6, dtypes.float32), _t("log_floor", 1.0, 1e6, dtypes.float32), _t("log_alpha", 0.0, 10.0, dtypes.float32)
+  return _amd._rel_q_prep_kernel(_p(0, (B, H, T, D), "f16"), _p(1, (B, T, H, D), "f32"), _p(2, (H, D), "f32"),
+                                 _v(3, "start_pos"), T, H, D, qc, lf, la, _t("is_win", 0, 1), _t("round_w", 0, 1))
+
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
   "amd_gemv_quant_f32": _b_qgemv,
@@ -331,6 +343,8 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "rdna4_flash_attn": functools.partial(_b_fa, True), "rdna3_flash_attn": functools.partial(_b_fa, False),
   "amd_hc_coeffs": _b_hc,
   "amd_gated_delta": _b_gd,
+  "amd_rel_kv_cache": _b_rel_kv_cache,
+  "amd_rel_q_prep": _b_rel_q_prep,
 }
 
 def _emit(name:str, fn:Callable[[], UOp]) -> tuple[pathlib.Path, str]:

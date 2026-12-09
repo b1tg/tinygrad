@@ -1296,3 +1296,39 @@ def _hc_coeffs_kernel(out:UOp, mix:UOp, flat:UOp, base:UOp, scale:UOp, count:int
   c = reg.after(reg[0].store(cv * ((it % 2).eq(0).where(colsum(cv), rowsum(cv)) + eps).reciprocal()).end(it))[0].load()
   return out[token, is_comb.where(lane + 8, lane - 16).valid(wave.eq(0) & (lane < 24))].store(is_comb.where(c, prepost)).end(lane, wave, token).sink(
     arg=KernelInfo(name="hc_coeffs", opts_to_apply=()))
+
+def _rel_kv_cache_kernel(done:UOp, k:UOp, v:UOp, cache_kv:UOp, start_pos:UOp, t_valid:UOp,
+                         T:UOp, Hkv:UOp, N:UOp, D:UOp, qk_clip:UOp, norm_eps:UOp) -> UOp:
+  pos, tv = _unbind(start_pos), _unbind(t_valid)
+  bth, lane = UOp.range(k.shape[0] * T * Hkv, 0, AxisType.GLOBAL), UOp.range(32, -1, AxisType.WARP)
+  bt, h, n_u = bth // Hkv, bth % Hkv, D // 32
+  b, t = bt // T, bt % T
+  u1, u2, u3 = UOp.range(n_u, 1, AxisType.UPCAST), UOp.range(n_u, 2, AxisType.UPCAST), UOp.range(n_u, 3, AxisType.UPCAST)
+  kv1, vv1 = k[b, t, h, lane + u1 * 32].load(), v[b, t, h, lane + u2 * 32].load()
+  k_ss = warp_reduce((kv1 * kv1).reduce(u1, arg=(Ops.ADD, 0)), full_wave=True)
+  v_ss = warp_reduce((vv1 * vv1).reduce(u2, arg=(Ops.ADD, 0)), full_wave=True)
+  k_sc = qk_clip * k_ss.sqrt().maximum(qk_clip).reciprocal()
+  v_sc = (v_ss * D.cast(dtypes.float32).reciprocal() + norm_eps).rsqrt()
+  d3, p_out = lane + u3 * 32, (pos + t).minimum(N - 1).valid(t < tv)
+  st = UOp.group(cache_kv[0, b, h, p_out, d3].store((k[b, t, h, d3].load() * k_sc).cast(dtypes.half)),
+                 cache_kv[1, b, h, p_out, d3].store((v[b, t, h, d3].load() * v_sc).cast(dtypes.half))).end(u3)
+  return UOp.group(st, done[UOp.const(0, dtypes.weakint).valid(bth.eq(0) & lane.eq(0))].store(0.0)).end(lane, bth).sink(
+    arg=KernelInfo(name="rel_kv_cache", opts_to_apply=()))
+
+def _rel_q_prep_kernel(out_q:UOp, q:UOp, q_clip:UOp, start_pos:UOp, T:UOp, H:UOp, D:UOp,
+                       qk_clip:UOp, log_floor:UOp, log_alpha:UOp, is_win:UOp, round_w:UOp) -> UOp:
+  pos = _unbind(start_pos)
+  bth, lane = UOp.range(q.shape[0] * T * H, 0, AxisType.GLOBAL), UOp.range(32, -1, AxisType.WARP)
+  bt, h, n_u = bth // H, bth % H, D // 32
+  b, t = bt // T, bt % T
+  u1, u2 = UOp.range(n_u, 1, AxisType.UPCAST), UOp.range(n_u, 2, AxisType.UPCAST)
+  def _qv(u:UOp) -> UOp:
+    c0 = q_clip[h, lane + u * 32].load()
+    return q[b, t, h, lane + u * 32].load() * round_w.eq(1).where(c0.cast(dtypes.half).float(), c0)
+  q1 = _qv(u1)
+  ss = warp_reduce((q1 * q1).reduce(u1, arg=(Ops.ADD, 0)), full_wave=True)
+  ls = is_win.eq(1).where(1.0, 1.0 + log_alpha * _fast_log2(((pos + t + 1).cast(dtypes.float32) * log_floor.reciprocal()).maximum(1.0))
+                          * math.log(2.0))
+  sc = qk_clip * ss.sqrt().maximum(qk_clip).reciprocal() * ls
+  return out_q[b, h, t, lane + u2 * 32].store((_qv(u2) * sc).cast(dtypes.half)).end(u2, lane, bth).sink(
+    arg=KernelInfo(name="rel_q_prep", opts_to_apply=()))

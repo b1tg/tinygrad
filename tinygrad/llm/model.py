@@ -46,12 +46,12 @@ def _get_kernel(name:str, **params:int|float) -> UOp|None:
   return None if (u := _load_kernel(name)) is None else u.specialize(**params)
 
 def _run_kernel(name:str, out_shape:tuple[int, ...], device:str|tuple[str, ...]|None,
-                *args:Tensor|UOp, axis:int|None=None, **params:int|float) -> Tensor|None:
+                *args:Tensor|UOp, axis:int|None=None, dtype=dtypes.float32, **params:int|float) -> Tensor|None:
   if (kern := _get_kernel(name, **params)) is None: return None
   if kern.op is Ops.SINK and kern.arg is None:
     kern = kern.substitute({b: b.replace(src=b.src[:1] + UOp.device_range_src(device), arg=replace(b.arg, device=device))
                             for b in kern.toposort() if b.op is Ops.ALLOC and b.arg.device is None})
-  out, used = UOp.alloc(out_shape, dtypes.float32, device=device, axis=axis), {p.arg.slot for p in kern.toposort() if p.op is Ops.PARAM}
+  out, used = UOp.alloc(out_shape, dtype, device=device, axis=axis), {p.arg.slot for p in kern.toposort() if p.op is Ops.PARAM}
   return Tensor(out.after(kern.call(out, *(UOp.const(0) if i not in used else a.uop if isinstance(a, Tensor) else a for i, a in enumerate(args, 1)))))
 
 @functools.cache
@@ -864,26 +864,41 @@ class RelAttentionBlock(TransformerBlock):
     log_scale = 1 if window else (1 + ra.log_scale_alpha * ((pos + 1).float() / ra.log_scale_floor).maximum(1).log()).reshape(1, T, 1, 1)
     xq, xk, xv = (x, x, x) if x.ndim == 3 else (x[:, :, 0], x[:, :, 1], x[:, :, 2])
     if not window: xq, xk, xv = self.attn_q_inp_norm(xq), self.attn_k_inp_norm(xk), self.attn_v_inp_norm(xv)
-    q = self.attn_q(xq).reshape(B, T, H, -1).float() * self.attn_q_clip["weight"]
+    q_lin = self.attn_q(xq).reshape(B, T, H, -1).float()
     k = self._conv(self.attn_k_conv, self.attn_k(xk), None if window else self.attn_k_conv_proj(xk)).reshape(B, T, cfg.n_kv_heads, -1)
     v = self._conv(self.attn_v_conv, self.attn_v(xv), None if window else self.attn_v_conv_proj(xv)).reshape(B, T, cfg.n_kv_heads, -1)
-    q, k, v = clip_norm(q, ra.qk_clip) * log_scale, clip_norm(k, ra.qk_clip), v.rmsnorm(eps=cfg.norm_eps)
-    kv = _cache_prefix(ckv:=_update_cache(self.cache_kv.transpose(0, 1), Tensor.stack(k, v, dim=1).transpose(2, 3), start_pos, 3), start_pos, T, 3)
     rel_q = clip_norm(self.attn_rel(xq).reshape(B, T, H, -1).float() * self.attn_rel_clip["weight"], ra.rel_clip) * log_scale
     rel = (rel_q @ self.attn_rel_bias["weight"].T).transpose(1, 2)  # (B, H, T, E)
-    dist = (pos.reshape(T, 1) - Tensor.arange(kv.shape[3])).clamp(0, rel.shape[-1])
-    bias = rel.pad((0, 1)).contiguous().gather(-1, dist.expand(B, H, T, -1).cast(dtypes.int32))
-    if (mask:=_causal_mask(x, start_pos, window)) is not None: bias = bias + mask
     sink = self.attn_sink_proj(xq).transpose(1, 2).unsqueeze(-1).float().contiguous()
-    N, Hkv, D, sp, T_pad, attn = int(self.cache_kv.shape[3]), cfg.n_kv_heads, cfg.head_dim, start_pos[0], rel.max_shape[2], None
-    if (target := _amd_target(x.device)) is not None and isinstance(B, int) and B <= 64 and T_pad <= 256 and D % 64 == 0 and D <= 512 \
-       and H // Hkv <= 8 and N % 64 == 0 and rel.shape[-1] <= 65536 and all(t.uop.axis is None for t in (q, rel, ckv, sink)):
-      attn = _run_kernel("amd_flash_decode_rel", (B, H, T_pad, D), x.device, q.transpose(1, 2).pad_to((B, H, T_pad, D)).half(), ckv.transpose(0, 1),
-                         rel.pad_to((B, H, T_pad, rel.shape[-1])), sink.reshape(B, H, T).pad_to((B, H, T_pad)),
-                         sp if isinstance(sp, UOp) else UOp.const(sp), B=B, H_KV=Hkv, G=H // Hkv, d_blks=D // 64, n_blks=N // 64, arch=target[0],
-                         C=min(max(1, max(8, 64 // (B * Hkv)) // T_pad), 64, ceildiv(window, 256) if window and T_pad > 1 else ceildiv(N, 64)),
-                         valid_kv_offset=1, window=window, extent=int(rel.shape[-1]), T=T_pad)
-    attn = (sink_attention(q.transpose(1, 2), kv[:, 0], kv[:, 1], bias, sink) if attn is None else attn[:, :, :T]).transpose(1, 2).reshape(B, T, -1)
+    N, Hkv, D, sp, T_pad = int(self.cache_kv.shape[3]), cfg.n_kv_heads, cfg.head_dim, start_pos[0], rel.max_shape[2]
+    sp_u, attn, q_h, ckv_t = sp if isinstance(sp, UOp) else UOp.const(int(sp)), None, None, None
+    can_fa = ((target := _amd_target(x.device)) is not None and isinstance(B, int) and B <= 64 and T_pad <= 256 and D % 64 == 0 and D <= 512
+              and H // Hkv <= 8 and N % 64 == 0 and rel.shape[-1] <= 65536 and all(t.uop.axis is None for t in (q_lin,k,v,rel,self.cache_kv,sink)))
+    if can_fa and isinstance(B, int) and T_pad <= 64 and self.cache_kv.dtype == dtypes.half and (qc_w := self.attn_q_clip["weight"]).uop.axis is None:
+      rw = int((u:=qc_w.uop).op is Ops.CAST and u.dtype == dtypes.half and u.src[0].dtype == dtypes.float and u.src[0].contiguous_view() is not None)
+      q_h = _run_kernel("amd_rel_q_prep", (B, H, T_pad, D), x.device, q_lin.pad_to((B, T_pad, H, D)).contiguous(),
+                        (Tensor(u.src[0]) if rw else qc_w.float()).contiguous(), sp_u, dtype=dtypes.half, B=B, T=T_pad, H=H, D=D,
+                        qk_clip=float(ra.qk_clip), log_floor=float(ra.log_scale_floor), log_alpha=float(ra.log_scale_alpha),
+                        is_win=int(bool(window)), round_w=rw)
+      if (kv_d := _run_kernel("amd_rel_kv_cache", (1,), x.device, k.pad_to((B, T_pad, Hkv, D)).float().contiguous(),
+          v.pad_to((B, T_pad, Hkv, D)).float().contiguous(), self.cache_kv, sp_u, T if isinstance(T, UOp) else UOp.const(int(T)), B=B, T=T_pad,
+          Hkv=Hkv, N=N, D=D, qk_clip=float(ra.qk_clip), norm_eps=float(cfg.norm_eps))) is not None: ckv_t = Tensor(self.cache_kv.uop.after(kv_d.uop))
+    if q_h is None or ckv_t is None:
+      q, k, v = clip_norm(q_lin * self.attn_q_clip["weight"], ra.qk_clip) * log_scale, clip_norm(k, ra.qk_clip), v.rmsnorm(eps=cfg.norm_eps)
+      ckv = _update_cache(self.cache_kv.transpose(0, 1), Tensor.stack(k, v, dim=1).transpose(2, 3), start_pos, 3)
+      q_h, ckv_t = q.transpose(1, 2).pad_to((B, H, T_pad, D)).half(), ckv.transpose(0, 1)
+    if can_fa and isinstance(B, int):
+      attn = _run_kernel("amd_flash_decode_rel", (B, H, T_pad, D), x.device, q_h, ckv_t, rel.pad_to((B, H, T_pad, rel.shape[-1])),
+                         sink.reshape(B, H, T).pad_to((B, H, T_pad)), sp_u, B=B, H_KV=Hkv, G=H // Hkv, d_blks=D // 64, n_blks=N // 64,
+                         arch=unwrap(target)[0], C=min(max(1, max(8, 64 // (B * Hkv)) // T_pad), 64, ceildiv(window, 256) if window and T_pad > 1
+                         else ceildiv(N, 64)), valid_kv_offset=1, window=window, extent=int(rel.shape[-1]), T=T_pad)
+    if attn is None:
+      kv = _cache_prefix(ckv, start_pos, T, 3)
+      dist = (pos.reshape(T, 1) - Tensor.arange(kv.shape[3])).clamp(0, rel.shape[-1])
+      bias = rel.pad((0, 1)).contiguous().gather(-1, dist.expand(B, H, T, -1).cast(dtypes.int32))
+      if (mask:=_causal_mask(x, start_pos, window)) is not None: bias = bias + mask
+      attn = sink_attention(q.transpose(1, 2), kv[:, 0], kv[:, 1], bias, sink)
+    attn = attn[:, :, :T].transpose(1, 2).reshape(B, T, -1)
     return self._conv(self.attn_post_conv, self.attn_output(attn * self.attn_gate(xq).sigmoid()))
 
   def _feed_forward(self, x:Tensor, tokens:Tensor|None=None) -> Tensor: return self._conv(self.ffn_post_conv, super()._feed_forward(x, tokens))
