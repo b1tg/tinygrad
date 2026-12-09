@@ -237,6 +237,39 @@ class TestSlopKernelsUIR(unittest.TestCase):
       self.assertEqual((len(vg), len(set(vg.tolist()))), (min(len(fin), 32), len(vg)))
       if len(vg): np.testing.assert_allclose(sc_t[r, vg].sum(), np.sort(sc_t[r, fin])[-len(vg):].sum(), rtol=1e-5, atol=1e-5)
 
+  def test_exact_flash_decode_sparse(self):
+    dev, tgt = self._require_amd()
+    rng = np.random.default_rng(47)
+    for B, H_KV, G, D, N, T, H_idx, K_blk, kpool, sp, C in (
+      (1, 2, 8, 128, 512, 1, 1, 32, 4, 250, 8), (1, 2, 8, 128, 512, 1, 1, 32, 4, 20, 8),
+      (1, 2, 8, 128, 512, 8, 1, 32, 4, 240, 1), (1, 2, 4, 128, 512, 1, 2, 16, 4, 300, 4)):
+      q = _rt((rng.standard_normal((B, H_KV * G, T, D)) * 0.25).astype(np.float16))
+      kv = _rt((rng.standard_normal((2, B, H_KV, N, D)) * 0.25).astype(np.float16))
+      pidx_np = np.full((B, H_idx, T, K_blk), -1, dtype=np.int32)
+      for b in range(B):
+        for h in range(H_idx):
+          for t in range(T):
+            nf = (sp + t + 1) // kpool
+            if nf > 0: pidx_np[b, h, t, :min(nf, K_blk)] = rng.choice(nf, size=min(nf, K_blk), replace=False)
+      got = _krun("amd_flash_decode_sparse", (B, H_KV * G, T, D), dev, q, kv, _rt(pidx_np), UOp.const(sp), B=B, H_KV=H_KV, G=G,
+                  d_blks=D // 64, n_blks=N // 64, C=C, arch=tgt[0], valid_kv_offset=1, T=T,
+                  H_idx=H_idx, K_blk=K_blk, kpool=kpool).numpy()
+      q_np, kv_np = q.numpy().astype(np.float32), kv.numpy().astype(np.float32)
+      ref = np.zeros_like(got)
+      for b in range(B):
+        for hk in range(H_KV):
+          ih = (hk * H_idx) // H_KV
+          for t in range(T):
+            vl = sp + t + 1
+            nf = vl // kpool
+            blks = pidx_np[b, ih, t][(pidx_np[b, ih, t] >= 0) & (pidx_np[b, ih, t] < nf)]
+            sel = np.concatenate([[bl * kpool + j for bl in blks for j in range(kpool)], np.arange(nf * kpool, vl)]).astype(np.int32)
+            k_s, v_s = kv_np[0, b, hk, sel], kv_np[1, b, hk, sel]
+            sc = (q_np[b, hk * G:(hk + 1) * G, t] @ k_s.T) * (D ** -0.5)
+            e = np.exp(sc - sc.max(-1, keepdims=True))
+            ref[b, hk * G:(hk + 1) * G, t] = (e / e.sum(-1, keepdims=True)) @ v_s
+      np.testing.assert_allclose(got, ref, rtol=5e-3, atol=5e-3)
+
   def test_multi_gpu_tp(self):
     if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required for 2-GPU TP")
     devs, rng = ("AMD:0", "AMD:1"), np.random.default_rng(31)

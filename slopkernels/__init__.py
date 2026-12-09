@@ -253,13 +253,14 @@ def _b_gemm(kg:int, ln:int) -> UOp:
   cond_zlds = (inf >= 256) & (inf % 256).eq(0) & (outf >= 16) & (tok >= 16)
   return UOp(Ops.WHERE, src=(cond_fp8, k_fp8_pipe, UOp(Ops.WHERE, src=(cond_zlds, k_zlds, k_f16))))
 
-def _b_flash_decode(rel:bool=False) -> UOp:
+def _b_flash_decode(rel:bool=False, sparse:bool=False) -> UOp:
   B, H_KV, G, db, C, nb = _t("B", 1, 64), _t("H_KV", 1, 256), _t("G", 1, 8), _t("d_blks", 1, 8), _t("C", 1, 64), _t("n_blks", 1, 65536)
-  voff, H, D, vkl, dpp = _t("valid_kv_offset", 0), H_KV * G, db * 64, _v(3 + 2 * rel, "valid_kv_len"), _t("arch", 9, 12) >= 11
-  W, E, T, causal = _t("window", 0), _t("extent", 1, 65536) if rel else 1, _t("T", 1, 256), 1 if rel else _t("causal", 0, 1)
+  voff, H, D, vkl, dpp = _t("valid_kv_offset", 0), H_KV * G, db * 64, _v(3 + 2 * rel + sparse, "valid_kv_len"), _t("arch", 9, 12) >= 11
+  W, E, T, causal = _t("window", 0), _t("extent", 1, 65536) if rel else 1, _t("T", 1, 256), 1 if (rel or sparse) else _t("causal", 0, 1)
+  H_idx, K_blk, kpool = (_t("H_idx", 1, 256), _t("K_blk", 1, 4096), _t("kpool", 1, 256)) if sparse else (1, 1, 1)
   bhkv = B * H_KV
-  c_eff = (bhkv <= 4).where(((nb >= 128) & (db <= 2)).where(16, C),
-                            (bhkv <= 8).where((nb >= 256).where(24, (nb >= 64).where(12, C)), C))
+  c_eff = C if sparse else (bhkv <= 4).where(((nb >= 128) & (db <= 2)).where(16, C),
+                                             (bhkv <= 8).where((nb >= 256).where(24, (nb >= 64).where(12, C)), C))
   c_eff = T.eq(1).where(c_eff, C)
   TC = T * c_eff
   b1 = G * (D * 2 + 8)
@@ -275,26 +276,32 @@ def _b_flash_decode(rel:bool=False) -> UOp:
   gs_s = ((G % 4).eq(0) & (waves_s >= 16) & db.eq(2) & c_eff.eq(12)).where(
     4, ((G % 2).eq(0) & (waves_s >= 2) & (db.eq(2) | (db >= 4))).where(2, 1))
   lpt = db.eq(1).where(8, db.eq(2).where(G.eq(1).where(8, 16), 32))
+  nkv_cap = (K_blk * kpool + kpool) if sparse else None
   k_direct = _amd._amd_flash_attention_decode_partial(
     _p(0, (B, H, T, D), "f32"), None, _p(1, (B, H, T, D), "f16"), _p(2, (2, B, H_KV, nb * 64, D), "f16"),
-    valid_kv_len=vkl + voff, d_blks=db, group=G, waves=waves_d, g_split=gs_d, lanes_per_tok=lpt, window=W, causal=causal, dpp=dpp)
+    valid_kv_len=vkl + voff, d_blks=db, group=G, waves=waves_d, g_split=gs_d, lanes_per_tok=lpt,
+    pidx=_p(3, (B, H_idx, T, K_blk), "i32") if sparse else None, kpool=kpool, window=W, causal=causal, dpp=dpp)
   k_part = _amd._amd_flash_attention_decode_partial(
     _p(0, (B, H, TC, D), "f16"), _p(1, (B, H, TC, 2), "f32"), _p(2, (B, H, T, D), "f16"), _p(3, (2, B, H_KV, nb * 64, D), "f16"),
-    valid_kv_len=_v(4 + rel, "valid_kv_len") + voff, d_blks=db, group=G, waves=waves_s, g_split=gs_s, lanes_per_tok=lpt, c_cap=c_eff,
-    rel=_p(4, (B, H, T, E), "f32") if rel else None, window=W, causal=causal, dpp=dpp)
+    valid_kv_len=_v(4 + rel + sparse, "valid_kv_len") + voff, d_blks=db, group=G, waves=waves_s, g_split=gs_s, lanes_per_tok=lpt, c_cap=c_eff,
+    rel=_p(4, (B, H, T, E), "f32") if rel else None, pidx=_p(4, (B, H_idx, T, K_blk), "i32") if sparse else None, kpool=kpool,
+    window=W, causal=causal, dpp=dpp)
   k_comb4 = _amd._amd_flash_decode_combine(_p(0, (B, H, T, D), "f32"), _p(1, (B, H, TC, D), "f16"), _p(2, (B, H, TC, 2), "f32"),
                                            valid_kv_len=_v(3 + rel, "valid_kv_len") + voff, c_cap=c_eff, epl=4,
-                                           sink=_p(3, (B, H, T), "f32") if rel else None, causal=causal, dpp=dpp)
+                                           sink=_p(3, (B, H, T), "f32") if rel else None, nkv_cap=nkv_cap, causal=causal, dpp=dpp)
   k_comb2 = _amd._amd_flash_decode_combine(_p(0, (B, H, T, D), "f32"), _p(1, (B, H, TC, D), "f16"), _p(2, (B, H, TC, 2), "f32"),
                                            valid_kv_len=_v(3 + rel, "valid_kv_len") + voff, c_cap=c_eff, epl=2,
-                                           sink=_p(3, (B, H, T), "f32") if rel else None, causal=causal, dpp=dpp)
+                                           sink=_p(3, (B, H, T), "f32") if rel else None, nkv_cap=nkv_cap, causal=causal, dpp=dpp)
   partial, stats = UOp.alloc((B, H, TC, D), dtypes.half, slot=0), UOp.alloc((B, H, TC, 2), dtypes.float32, slot=1)
-  rel_args, sink_args = ((_p(3, (B, H, T, E), "f32"),), (_p(4, (B, H, T), "f32"),)) if rel else ((), ())
-  cp = k_part.call(partial, stats, _p(1, (B, H, T, D), "f16"), _p(2, (2, B, H_KV, nb * 64, D), "f16"), *rel_args, vkl)
-  k_split = UOp(Ops.WHERE, src=((db % 2).eq(0),
-                                UOp.sink(k_comb4.call(_p(0, (B, H, T, D), "f32"), partial.after(cp), stats.after(cp), *sink_args, vkl)),
-                                UOp.sink(k_comb2.call(_p(0, (B, H, T, D), "f32"), partial.after(cp), stats.after(cp), *sink_args, vkl))))
+  ex_args = (_p(3, (B, H, T, E), "f32"),) if rel else (_p(3, (B, H_idx, T, K_blk), "i32"),) if sparse else ()
+  sink_args = (_p(4, (B, H, T), "f32"),) if rel else ()
+  cp = k_part.call(partial, stats, _p(1, (B, H, T, D), "f16"), _p(2, (2, B, H_KV, nb * 64, D), "f16"), *ex_args, vkl)
+  k_split = UOp.sink(k_comb2.call(_p(0, (B, H, T, D), "f32"), partial.after(cp), stats.after(cp), vkl)) if sparse else UOp(
+    Ops.WHERE, src=((db % 2).eq(0),
+                    UOp.sink(k_comb4.call(_p(0, (B, H, T, D), "f32"), partial.after(cp), stats.after(cp), *sink_args, vkl)),
+                    UOp.sink(k_comb2.call(_p(0, (B, H, T, D), "f32"), partial.after(cp), stats.after(cp), *sink_args, vkl))))
   if rel: return k_split
+  if sparse: return UOp(Ops.WHERE, src=(C.eq(1), k_direct, k_split))
   return UOp(Ops.WHERE, src=((T.eq(1) & (bhkv >= 32) & G.eq(1)) | C.eq(1), k_direct, k_split))
 
 def _b_fa(rdna4:bool) -> UOp:
@@ -332,6 +339,7 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "amd_gemv_quant_f32": _b_qgemv,
   **{f"{a}_gemm_f16": functools.partial(_b_gemm, kg, ln) for a, kg, ln in (("rdna4", 2, 32), ("rdna3", 1, 32), ("cdna", 4, 64))},
   "amd_flash_decode": _b_flash_decode, "amd_flash_decode_rel": functools.partial(_b_flash_decode, True),
+  "amd_flash_decode_sparse": functools.partial(_b_flash_decode, False, True),
   "rdna4_flash_attn": functools.partial(_b_fa, True), "rdna3_flash_attn": functools.partial(_b_fa, False),
   "amd_hc_coeffs": _b_hc,
   "amd_gated_delta": _b_gd,
