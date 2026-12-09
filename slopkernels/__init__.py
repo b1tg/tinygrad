@@ -323,6 +323,10 @@ def _b_gd() -> UOp:
           _p(6, (ba, hd, vt * 4, K), "f32"))
   return _amd._gated_delta_prefill_kernel(*args, k_blks=kb, alpha_k=ak, start_pos=sp, arch=arch)
 
+def _b_topk_indices() -> UOp:
+  rows, N, k, dpp = _t("rows", 1, 65536), _t("N", 1, 1 << 21), _t("k", 1, 4096), _t("arch", 9, 12) >= 11
+  return _amd._amd_topk_indices_kernel(_p(0, (rows, k), "i32"), _p(1, (rows, N), "f32"), _p(2, (rows,), "i32"), k_out=k, dpp=dpp)
+
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
   "amd_gemv_quant_f32": _b_qgemv,
@@ -331,6 +335,7 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "rdna4_flash_attn": functools.partial(_b_fa, True), "rdna3_flash_attn": functools.partial(_b_fa, False),
   "amd_hc_coeffs": _b_hc,
   "amd_gated_delta": _b_gd,
+  "amd_topk_indices": _b_topk_indices,
 }
 
 def _emit(name:str, fn:Callable[[], UOp]) -> tuple[pathlib.Path, str]:
