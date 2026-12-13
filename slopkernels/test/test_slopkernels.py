@@ -128,7 +128,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     llm_model._load_kernel.cache_clear()
     llm_model._get_kernel.cache_clear()
     self.assertEqual((len(all_uirs), len(list(uir_dir.glob("*.uir")))), (len(slopkernels._BUILDERS), len(all_uirs)))
-    self.assertLess(sum(len(v) for v in all_uirs.values()), 1 << 20)
+    self.assertLess(sum(len(v) for v in all_uirs.values()), 1_200_000)
     for name, uir in all_uirs.items():
       self.assertNotIn("\x1b", uir)
       self.assertIn("addrspace=TEMPLATE", uir)
@@ -273,7 +273,8 @@ class TestSlopKernelsUIR(unittest.TestCase):
     sc_t[0, 3:7], sc_t[1, 10:20], sc_t[2, ::3], sc_t[3, ::4] = -np.inf, 1.5, -np.inf, 1.5
     sc = _rt(sc_t)
     for n_cols in (0, 12, 500, 2048):
-      tk_got = _krun("amd_indexer_topk", (4, 32), dev, sc, UOp.const(n_cols), dtype=dtypes.int32, rows=4, N=2048, k=32, arch=tgt[0]).numpy()
+      tk_got = _krun("amd_indexer_topk", (4, 32), dev, sc, UOp.const(n_cols), dtype=dtypes.int32, rows=4, N=2048, k=32,
+                     col_add=0, col_div=1, col_mul=1, arch=tgt[0]).numpy()
       for r in range(4):
         vg, fin = tk_got[r][tk_got[r] >= 0], np.flatnonzero(np.isfinite(sc_t[r, :n_cols]))
         np.testing.assert_array_equal(np.sort(vg), np.sort(fin[np.argsort(-sc_t[r, fin], kind="stable")[:min(len(fin), 32)]]))
@@ -281,6 +282,77 @@ class TestSlopKernelsUIR(unittest.TestCase):
     ties[1, ::2], ties[2, ::199], ties[2, 1::17], ties[3] = -0.0, 2.0, 1.0, -1.0
     with Context(SLOP=0): ref = topk_mask(xt := _rt(ties), 32).numpy()
     with Context(SLOP=1): np.testing.assert_array_equal(topk_mask(xt, 32).numpy(), ref)
+
+  def test_exact_compressed_indexer_and_attn(self):
+    import tinygrad.llm.model as llm_model
+    dev, tgt = self._require_amd()
+    rng = np.random.default_rng(43)
+    def ref_sc(iq, w, ik):
+      return (np.maximum(np.einsum("thk,pk->thp", iq[0].astype(np.float32), ik[0].astype(np.float32)), 0.0) * (w[0, :, :, None] / 64.0)).sum(1)
+    def run_idx(iq, w, ik, ci, pos, k, ratio, cm=0, kb=0, bs=1):
+      T, P = iq.shape[1], ik.shape[1]
+      sc_cols = kb * bs if cm == 2 else P
+      kw = dict(B=1, T=T, H=32, db=2, P=P, ratio=ratio, kb=kb, bs=bs, arch=tgt[0])
+      sc = unwrap(llm_model._run_kernel("amd_indexer_scores", (1, T, sc_cols), dev, _rt(iq), _rt(w), _rt(ik), ci, 0, UOp.const(pos),
+                                        cm=2 if cm == 2 else 0, **kw))
+      pidx = unwrap(llm_model._run_kernel("amd_indexer_topk", (1, T, k), dev, sc, UOp.const(pos), dtype=dtypes.int32, rows=T, N=sc_cols, k=k,
+                                          col_add=T + (bs - 1) * ratio if cm == 2 else T, col_div=ratio * bs if cm == 2 else ratio,
+                                          col_mul=bs if cm == 2 else 1, arch=tgt[0])).numpy()[0]
+      if cm == 2:
+        ci_np = ci.numpy()[0]
+        pidx = np.where(pidx >= 0, np.take_along_axis(ci_np, np.maximum(pidx // bs, 0), axis=-1) * bs + (pidx % bs), -1)
+        return np.concatenate([pidx, ci_np], axis=-1)
+      if cm == 1:
+        nb = (P + bs - 1) // bs
+        bsc = unwrap(llm_model._run_kernel("amd_indexer_scores", (1, T, nb), dev, 0, 0, 0, 0, sc, UOp.const(pos), cm=1, **kw))
+        co = unwrap(llm_model._run_kernel("amd_indexer_topk", (1, T, kb), dev, bsc, UOp.const(pos), dtype=dtypes.int32, rows=T, N=nb, k=kb,
+                                          col_add=T + (bs - 1) * ratio, col_div=ratio * bs, col_mul=1, arch=tgt[0])).numpy()[0]
+        return np.concatenate([pidx, co], axis=-1)
+      return pidx
+    for T, P_max, k_top, ratio, pos in ((1, 1024, 32, 2, 500), (4, 1024, 32, 2, 20), (4, 1024, 64, 2, 900)):
+      iq_np, w_np, ik_np = (rng.standard_normal(sh).astype(dt)
+                            for sh, dt in (((1, T, 32, 128), np.float16), ((1, T, 32), np.float32), ((1, P_max, 128), np.float16)))
+      got, ref = run_idx(iq_np, w_np, ik_np, UOp.const(0), pos, k_top, ratio), ref_sc(iq_np, w_np, ik_np)
+      for t in range(T):
+        nv, vg = min((pos + t + 1) // ratio, P_max), got[t][got[t] >= 0]
+        self.assertEqual((len(vg), len(set(vg.tolist()))), (min(nv, k_top), len(vg)))
+        if nv > 0: np.testing.assert_allclose(ref[t, vg].sum(), ref[t, np.argsort(-ref[t, :nv])[:min(nv, k_top)]].sum(), rtol=2e-3, atol=2e-3)
+    T, P_max, k_top, k_blk, bs, pos = 2, 512, 16, 12, 8, 300
+    iq1, w1, iq2, w2 = (rng.standard_normal(sh).astype(dt) for sh, dt in (((1, T, 32, 128), np.float16), ((1, T, 32), np.float32)) * 2)
+    ik_c = rng.standard_normal((1, P_max, 128)).astype(np.float16)
+    out1 = run_idx(iq1, w1, ik_c, UOp.const(0), pos, k_top, 1, cm=1, kb=k_blk, bs=bs)
+    out2, s2_ref = run_idx(iq2, w2, ik_c, _rt(out1[None, :, k_top:].copy()), pos, k_top, 1, cm=2, kb=k_blk, bs=bs), ref_sc(iq2, w2, ik_c)
+    np.testing.assert_array_equal(out2[:, k_top:], out1[:, k_top:])
+    for t in range(T):
+      nv, cblks, vg = pos + t + 1, out1[t, k_top:][out1[t, k_top:] >= 0], out2[t, :k_top][out2[t, :k_top] >= 0]
+      self.assertIn((nv - 1) // bs, cblks.tolist())
+      cp = np.array([b * bs + j for b in cblks for j in range(bs) if b * bs + j < nv], dtype=np.int32)
+      self.assertEqual(len(vg), k_top)
+      self.assertTrue(set(vg.tolist()).issubset(set(cp.tolist())))
+      np.testing.assert_allclose(s2_ref[t, vg].sum(), s2_ref[t, cp[np.argsort(-s2_ref[t, cp])[:k_top]]].sum(), rtol=2e-3, atol=2e-3)
+    for H, T, D, S, P_max, K_top, ratio, use_idx, pos in ((8, 1, 128, 16, 64, 16, 2, 1, 80), (4, 4, 64, 8, 32, 8, 2, 1, 30),
+                                                          (4, 1, 128, 16, 32, 1, 0, 0, 10), (4, 2, 64, 8, 32, 1, 2, 0, 20)):
+      q_np, kw_np, pl_np, sk_np = ((rng.standard_normal(sh) * 0.5).astype(dt)
+                                   for sh, dt in (((1, H, T, D), np.float16), ((1, S + T, D), np.float16),
+                                                  ((1, P_max, D), np.float16), ((H,), np.float32)))
+      pidx_np = np.full((1, T, K_top), -1, dtype=np.int32)
+      if use_idx:
+        for t in range(T):
+          if (nv := min((pos + t + 1) // ratio, P_max)) > 0: pidx_np[0, t, :min(nv, K_top)] = rng.choice(nv, size=min(nv, K_top), replace=False)
+      p_arg = _rt(pidx_np.reshape(-1) if use_idx else np.zeros(1, np.int32))
+      got = _krun("amd_compressed_attn", (1, H, T, D), dev, _rt(q_np), _rt(kw_np), _rt(pl_np), p_arg, _rt(sk_np), UOp.const(pos),
+                  B=1, H=H, T=T, db=D // 64, S=S, W=S + T, P=P_max, K=K_top, ratio=ratio, use_idx=use_idx, arch=tgt[0]).numpy()
+      ref = np.zeros((1, H, T, D), dtype=np.float32)
+      for t in range(T):
+        kvs = [kw_np[0, max(t + 1, S - pos):S + t + 1].astype(np.float32)]
+        if ratio > 0:
+          sel = pidx_np[0, t][pidx_np[0, t] >= 0] if use_idx else np.arange(min((pos + t + 1) // ratio, P_max))
+          if len(sel): kvs.append(pl_np[0, sel].astype(np.float32))
+        kv_all = np.concatenate(kvs, axis=0)
+        sc_s = np.concatenate([(q_np[0, :, t, :].astype(np.float32) @ kv_all.T) * (D ** -0.5), sk_np[:, None]], axis=-1)
+        e = np.exp(sc_s - sc_s.max(-1, keepdims=True))
+        ref[0, :, t, :] = (e[:, :-1] / e.sum(-1, keepdims=True)) @ kv_all
+      np.testing.assert_allclose(got, ref, rtol=5e-3, atol=5e-3)
 
   def test_multi_gpu_tp(self):
     if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required for 2-GPU TP")

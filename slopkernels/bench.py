@@ -52,7 +52,7 @@ _AMD_PEAKS: dict[tuple[tuple[int, ...], int], tuple[str, float, float]] = {
 _KNAME_WEIGHT: dict[str, int] = {
   "amd_gated_delta": 0, "rdna4_flash_attn": 1, "rdna3_flash_attn": 1, "rdna4_gemm_f16": 2, "rdna3_gemm_f16": 2,
   "cdna_gemm_f16": 2, "amd_gemv_quant_f32": 3, "amd_flash_decode": 4, "amd_flash_decode_rel": 4, "amd_gemv_f16_f32": 5, "amd_hc_coeffs": 6,
-  "amd_attn_res_mix": 6, "amd_argmax": 6, "amd_loop_ctrl": 6, "amd_indexer_topk": 6,
+  "amd_attn_res_mix": 6, "amd_argmax": 6, "amd_loop_ctrl": 6, "amd_indexer_topk": 6, "amd_indexer_scores": 6, "amd_compressed_attn": 4,
 }
 
 @dataclass(frozen=True)
@@ -853,7 +853,7 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
 
   def _add_indexer_topk(rows:int, n:int, k:int) -> None:
     spec = KernelSpec("amd_indexer_topk", (rows, k), (((rows, n), dtypes.float32), ("n_cols", 0, n)),
-                      (("N", n), ("arch", target[0]), ("k", k), ("rows", rows)), dtypes.int32)
+                      (("N", n), ("arch", target[0]), ("col_add", 0), ("col_div", 1), ("col_mul", 1), ("k", k), ("rows", rows)), dtypes.int32)
     def _setup() -> tuple[tuple[Tensor | UOp, ...], VerifyFn]:
       def _verify(out:Tensor) -> None:
         idx, x_np = out.numpy(), _eval_nonuniform_np(0, rows * n, dtypes.float32, 5.0, 0.061).reshape(rows, n)
@@ -861,6 +861,45 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
           np.testing.assert_array_equal(np.sort(idx[r]), np.sort(np.argsort(-x_np[r], kind="stable")[:k]))
       return (ws.nonuniform((rows, n), dtypes.float32, 5.0, 0.061), UOp.variable("n_cols", 0, n).bind(n)), _verify
     _add(f"indexer_topk_{rows}x{n}_k{k}", rows * (n + k) * 4, 0, _setup, spec)
+
+  def _add_indexer_scores(t:int, p:int, h:int=32, d:int=128, ratio:int=2) -> None:
+    pv = p * ratio - 1
+    spec = KernelSpec("amd_indexer_scores", (1, t, p),
+                      (((1, t, h, d), dtypes.half), ((1, t, h), dtypes.float32), ((1, p, d), dtypes.half), 0, 0, ("pos", 0, p * ratio)),
+                      (("B", 1), ("H", h), ("P", p), ("T", t), ("arch", target[0]), ("bs", 1), ("cm", 0), ("db", d // 64), ("kb", 0),
+                       ("ratio", ratio)), dtypes.float32)
+    def _setup() -> tuple[tuple[Tensor | UOp, ...], VerifyFn]:
+      cfgs = (((1, t, h, d), dtypes.half, 0.031), ((1, t, h), dtypes.float32, 0.071), ((1, p, d), dtypes.half, 0.047))
+      def _verify(out:Tensor) -> None:
+        iq_n, w_n, ik_n = (_eval_nonuniform_np(0, prod(s), dt, 0.5, fr).reshape(s[1:]).astype(np.float32) for s, dt, fr in cfgs)
+        ref = (np.maximum(np.einsum("thk,pk->thp", iq_n, ik_n), 0.0) * (w_n[:, :, None] * (h * d) ** -0.5)).sum(1)
+        _assert_close(out.numpy()[0], ref, 2e-2, 2e-2)
+      return (*(ws.nonuniform(s, dt, 0.5, fr) for s, dt, fr in cfgs), UOp.const(0), UOp.const(0), UOp.variable("pos", 0, p * ratio).bind(pv)), _verify
+    _add(f"indexer_scores_T{t}_P{p}", (t * h * d + p * d) * 2 + t * p * 4, 2 * t * h * p * d, _setup, spec)
+
+  def _add_compressed_attn(t:int, p:int, k_top:int, h:int=64, d:int=512, s:int=128, ratio:int=2) -> None:
+    w, pv = s + t, min(p * ratio - 1, s + p * ratio // 2)
+    spec = KernelSpec("amd_compressed_attn", (1, h, t, d),
+                      (((1, h, t, d), dtypes.half), ((1, w, d), dtypes.half), ((1, p, d), dtypes.half),
+                       ((t * k_top,), dtypes.int32), ((h,), dtypes.float32), ("pos", 0, pv)),
+                      (("B", 1), ("H", h), ("K", k_top), ("P", p), ("S", s), ("T", t), ("W", w),
+                       ("arch", target[0]), ("db", d // 64), ("ratio", ratio), ("use_idx", 1)), dtypes.float32)
+    def _setup() -> tuple[tuple[Tensor | UOp, ...], VerifyFn]:
+      idx_np = np.tile(np.arange(k_top, dtype=np.int32), (t, 1))
+      cfgs = (((1, h, t, d), dtypes.half, 0.031), ((1, w, d), dtypes.half, 0.047), ((1, p, d), dtypes.half, 0.059), ((h,), dtypes.float32, 0.071))
+      def _verify(out:Tensor) -> None:
+        q_n, kw_n, pl_n, sk_n = (_eval_nonuniform_np(0, prod(sh), dt, 0.5, fr).reshape(sh[1:] if len(sh) > 1 else sh).astype(np.float32)
+                                 for sh, dt, fr in cfgs)
+        ref = np.zeros((1, h, t, d), dtype=np.float32)
+        for ti in range(t):
+          kv_all = np.concatenate([kw_n[max(ti + 1, s - pv):s + ti + 1], pl_n[idx_np[ti]]], axis=0)
+          sc_s = np.concatenate([(q_n[:, ti, :] @ kv_all.T) * (d ** -0.5), sk_n[:, None]], axis=-1)
+          e = np.exp(sc_s - sc_s.max(-1, keepdims=True))
+          ref[0, :, ti, :] = (e[:, :-1] / e.sum(-1, keepdims=True)) @ kv_all
+        _assert_close(out.numpy(), ref, 5e-3, 5e-3)
+      ts = [ws.nonuniform(sh, dt, 0.5, fr) for sh, dt, fr in cfgs]
+      return (ts[0], ts[1], ts[2], Tensor(idx_np.reshape(-1), device=dev).realize(), ts[3], UOp.variable("pos", 0, pv).bind(pv)), _verify
+    _add(f"compressed_attn_T{t}_P{p}_K{k_top}", (h * t * d + (s + k_top) * d) * 2 + h * t * d * 4, 4 * h * t * (s + k_top) * d, _setup, spec)
 
   # ---- 1. Quant GEMV / Grouped / SDOT4 / GEMM ----
   for qn in _ALL_QUANTS: _add_qlinear(qn, 1, 4096, 4096, dtypes.float32)
@@ -1027,6 +1066,8 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
   for ba, vo in ((1, 128256), (1, 201024), (1, 248320), (4, 201024)): _add_argmax(ba, vo)
   for lc in ((1, 2304, 64), (4, 2304, 64, 3, 1, 4, 1, 1), (32, 2304, 64, 3, 2, 4, 2, 1), (16, 512, 128, 1, 0, 4, 0, 0)): _add_loop_ctrl(*lc)
   for rows, n, k in ((1, 4096, 2048), (1, 16384, 2048), (64, 4096, 2048), (64, 16384, 2048)): _add_indexer_topk(rows, n, k)
+  for t, p in ((1, 4096), (1, 16384), (32, 4096)): _add_indexer_scores(t, p)
+  for t, p, k_top in ((1, 2048, 512), (1, 8192, 512), (32, 2048, 512)): _add_compressed_attn(t, p, k_top)
   return entries
 
 # ******** real tinygrad/llm/model.py end-to-end layers (dispatch, fusion, L2/L3 & barrier coverage) ********
@@ -1192,7 +1233,7 @@ def _run_e2e_entries(e2e_entries:list[E2EEntry], dev:str, jobs:int, warmup:int, 
 
 _CATS: tuple[str, ...] = ("llm_e2e", "quant_gemv_decode", "quant_gemv_batch", "quant_gemm_prefill", "moe_decode", "moe_prefill",
                           "dense_gemv", "flash_attn_prefill", "flash_attn_decode", "gated_delta", "hc_coeffs", "attn_res_mix", "argmax", "loop_ctrl",
-                          "indexer_topk")
+                          "indexer_topk", "indexer_scores", "compressed_attn")
 
 _CORE_LLM_OPS: frozenset[str] = frozenset((
   "quant_gemv_Q4_K_1x4096x4096", "quant_gemv_Q4_K_1x14336x4096", "quant_gemv_Q4_K_1x4096x14336",
@@ -1216,6 +1257,7 @@ _CORE_LLM_OPS: frozenset[str] = frozenset((
   "gated_delta_H32_T1_D128", "gated_delta_H48_T128_D128", "gated_delta_kda_H32_T128_D128_sp0",
   "hc_coeffs_1x16384", "hc_coeffs_128x16384_it5", "attn_res_mix_1x5x4x2304", "attn_res_mix_32x8x3x2304",
   "argmax_1x201024", "argmax_1x248320", "loop_ctrl_1x2304x64", "loop_ctrl_32x2304x64", "indexer_topk_1x16384_k2048", "indexer_topk_64x4096_k2048",
+  "indexer_scores_T1_P4096", "compressed_attn_T1_P2048_K512",
 ))
 
 def _is_core_llm(name:str) -> bool: return name.startswith("llm_e2e_") or name in _CORE_LLM_OPS
@@ -1227,7 +1269,8 @@ def _op_category(name:str) -> str:
                    ("moe_gemv_", "moe_decode"), ("moe_prefill_", "moe_prefill"), ("dense_gemv_", "dense_gemv"),
                    ("flash_attn_prefill_", "flash_attn_prefill"), ("flash_attn_decode_", "flash_attn_decode"),
                    ("gated_delta_", "gated_delta"), ("hc_coeffs_", "hc_coeffs"), ("attn_res_mix_", "attn_res_mix"), ("argmax_", "argmax"),
-                   ("loop_ctrl_", "loop_ctrl"), ("indexer_topk_", "indexer_topk")):
+                   ("loop_ctrl_", "loop_ctrl"), ("indexer_topk_", "indexer_topk"), ("indexer_scores_", "indexer_scores"),
+                   ("compressed_attn_", "compressed_attn")):
     if name.startswith(pfx): return cat
   return "other"
 
