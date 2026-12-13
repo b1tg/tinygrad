@@ -297,14 +297,19 @@ def permute_rope(w:Tensor, n_heads:int, rope_dim:int) -> Tensor:
   prefix = x.shape[1]-rope_dim
   return x[:, :prefix].cat(x[:, prefix:].rearrange("n (h two) d -> n (two h) d", two=2), dim=1).reshape(w.shape)
 
-def topk_mask(x:Tensor, k:int) -> Tensor:
+def topk_indices(x:Tensor, k:int) -> Tensor|None:
   if (tgt := _amd_target(x.device)) and x.ndim >= 2 and x.uop.axis is None and x.max_shape[-1] > 16 and k <= 4096:
     ms, M = tuple(int(s) for s in x.max_shape), x.shape[-1]
     if (idx := _run_kernel("amd_indexer_topk", (*ms[:-1], k), x.device, x.pad_to(ms, value=-math.inf).float().contiguous(),
         M if isinstance(M, UOp) and M.is_bound_var else UOp.const(ms[-1]), dtype=dtypes.int32,
         rows=prod(ms[:-1]), N=ms[-1], k=k, arch=tgt[0])) is not None:
-      idx = idx.shrink(tuple((0, s) for s in (*x.shape[:-1], k)))
-      return x.zeros_like(dtype=dtypes.bool).pad(((0, 0),) * (x.ndim - 1) + ((0, 1),)).scatter(-1, (idx >= 0).where(idx, M), True)[..., :M]
+      return idx.shrink(tuple((0, s) for s in (*x.shape[:-1], k)))
+  return None
+
+def topk_mask(x:Tensor, k:int) -> Tensor:
+  if (idx := topk_indices(x, k)) is not None:
+    M = x.shape[-1]
+    return x.zeros_like(dtype=dtypes.bool).pad(((0, 0),) * (x.ndim - 1) + ((0, 1),)).scatter(-1, (idx >= 0).where(idx, M), True)[..., :M]
   return x.zeros_like(dtype=dtypes.bool).scatter(-1, x.topk(k)[1], True)
 
 def tempered_logits(logits:Tensor, temperature:Tensor, config:TransformerConfig) -> Tensor:
@@ -768,6 +773,7 @@ class TransformerBlock(FFNBlock):
     assigned_kv = _update_cache(self.cache_kv.transpose(0, 1), Tensor.stack(k, v).transpose(0, 1), start_pos, 3)
     sw, causal = self.config.sliding_window, self.config.causal
     # optional custom flash attention speedup on the KV cache
+    has_idx = idx_mask is None and self.indexer is not None and self.config.max_context > self.indexer.idx.top_k
     if idx_mask is None and (not sw or not causal) and not hasattr(self, 'attn_sinks') and len(start_pos) == 1 \
         and (target := _amd_target(x.device)) is not None:
       kv, T_real, sp = assigned_kv.transpose(0, 1), q.shape[2], start_pos[0]
@@ -778,18 +784,24 @@ class TransformerBlock(FFNBlock):
       q_axis, valid_kv = q_in.uop.axis, sp if isinstance(sp, UOp) else UOp.const(int(sp))
       valid_kv_offset, attn = T_real if isinstance(T_real, int) else 0, None
       if ((resolve(T_real == 1, False) and sh_m == 1) if causal else (isinstance(T_real, int) and sh_m <= 256)) \
-          and D % 64 == 0 and 1 <= D <= 512 and 1 <= (group := sh_h // sh_hkv) <= 8 and N_phys % 64 == 0:
+          and D % 64 == 0 and 1 <= D <= 512 and 1 <= (group := sh_h // sh_hkv) <= 16 and N_phys % 64 == 0:
         sw_eff = sw + sh_m - 1 if sw and not causal else sw
         c = min(max(1, max(8, 64 // (sh_b * sh_hkv)) // sh_m), 64, ceildiv(sw_eff, 256) if sw_eff and sh_m > 1 else ceildiv(N_phys, 64))
-        attn = _run_kernel("amd_flash_decode", q_shard, q_in.device, q_in, kv, valid_kv, axis=q_axis, B=sh_b, H_KV=sh_hkv, G=group, d_blks=D // 64,
-                           n_blks=N_phys // 64, C=c, arch=target[0], valid_kv_offset=1 if causal else sh_m, window=sw_eff, T=sh_m, causal=int(causal))
-      elif causal and target[0] != 9 and D % 64 == 0 and 1 <= D <= 512 and N_phys % 32 == 0 and (q_t := int(q_in.shape[2])) % 32 == 0:
+        if has_idx: idx_mask = unwrap(self.indexer)(x, x, start_pos, self.freqs_cis, sparse_idx=_load_kernel("amd_flash_decode") is not None)
+        if not has_idx or unwrap(idx_mask).dtype == dtypes.int32:
+          mk, mtk = (unwrap(self.indexer).idx.kpool, int(unwrap(idx_mask).shape[-1])) if has_idx else (0, 0)
+          attn = _run_kernel("amd_flash_decode", q_shard, q_in.device, q_in, kv, valid_kv,
+                             *((unwrap(idx_mask).reshape(sh_b, sh_m, -1),) if mk else ()), axis=q_axis, B=sh_b, H_KV=sh_hkv, G=group, d_blks=D // 64,
+                             n_blks=N_phys // 64, C=c, arch=target[0], valid_kv_offset=1 if causal else sh_m, window=sw_eff, T=sh_m,
+                             causal=int(causal), mask_kpool=mk, mask_tkp=mtk)
+      elif not has_idx and causal and target[0] != 9 and D % 64 == 0 and 1 <= D <= 512 and N_phys % 32 == 0 and (q_t := int(q_in.shape[2])) % 32 == 0:
         attn = _run_kernel(f"{'rdna4' if target[0] == 12 else 'rdna3'}_flash_attn", q_shard, q_in.device, q_in, kv, valid_kv,
                            T_real if isinstance(T_real, UOp) else UOp.const(q_t), axis=q_axis, B=sh_b, H=sh_h, H_KV=sh_hkv, m_blks=q_t // 32,
                            d_blks=D // 64, n_blks=N_phys // 32, valid_kv_offset=valid_kv_offset, q_start_from_end=0 if isinstance(T_real, UOp) else 1)
       if attn is not None:
         attn = (attn if not isinstance(T_real, UOp) else attn[:, :, :T_real]).transpose(1, 2).reshape(B, T, -1)
         return self.attn_output(attn if not self.config.attn_output_gate else (attn * gate.sigmoid()))
+    if idx_mask is None and has_idx: idx_mask = unwrap(self.indexer)(x, x, start_pos, self.freqs_cis)
     assigned_kv = _cache_prefix(assigned_kv, start_pos, T, 3).transpose(0, 1)
     k, v = assigned_kv[0], assigned_kv[1]
     mask = (idx_mask.repeat_interleave(self.config.n_heads // int(idx_mask.shape[1]), dim=1) if idx_mask is not None else
@@ -799,7 +811,7 @@ class TransformerBlock(FFNBlock):
     return self.attn_output(attn if not self.config.attn_output_gate else (attn * gate.sigmoid()))
 
   def _indexer_mask(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None) -> Tensor|None:
-    if self.indexer is None or self.config.max_context <= self.indexer.idx.top_k: return idx_mask
+    if self.indexer is None or self.config.max_context <= self.indexer.idx.top_k or not self.config.indexer_shared: return idx_mask
     return self.indexer(x, x, start_pos, self.freqs_cis)
 
   def _init_state(self, x:Tensor):
@@ -988,7 +1000,8 @@ class Indexer:
                                   *((2, self.idx.head_dim) if hasattr(self, "compressor_gate") else (self.idx.head_dim,)),
                                   dtype=dtypes.half, device=x.device)
 
-  def __call__(self, x:Tensor, q:Tensor, start_pos:StartPos, freqs:Tensor|None=None, index_k:Tensor|None=None, idx_mask:Tensor|None=None) -> Tensor:
+  def __call__(self, x:Tensor, q:Tensor, start_pos:StartPos, freqs:Tensor|None=None, index_k:Tensor|None=None, idx_mask:Tensor|None=None,
+               sparse_idx:bool=False) -> Tensor:
     (B, T, _), idx, S = x.shape, self.idx, ssimplify(smax(start_pos) + x.shape[1])
     if index_k is None and hasattr(self, "compressor"): index_k = self.compressor(x, start_pos, unwrap(freqs))  # pooled, roped and cached
     k = index_k.float() if index_k is not None else self.attn_k(x) if idx.qsa else self.k_norm(self.attn_k(x))
@@ -1028,6 +1041,7 @@ class Indexer:
       blocks = (Tensor.arange(blocks.shape[-1]) == ((q_pos + 1) // idx.kpool - 1) // block_size).where(math.inf, blocks)
       return picked.cat(topk_mask(blocks, min(top_k_blocks, int(blocks.shape[-1]))).repeat_interleave(block_size, dim=-1)[..., :n], dim=1)
     if idx.msa: scores = (Tensor.arange(scores.shape[-1]) == q_pos // idx.kpool).where(math.inf, scores)
+    if sparse_idx and not idx.msa and (t_idx := topk_indices(scores, idx.top_k // idx.kpool)) is not None: return t_idx
     # selected incomplete pools add only tail/future tokens, handled by the final tail and causal mask
     picked = topk_mask(scores, idx.top_k // idx.kpool).repeat_interleave(idx.kpool, dim=-1)[..., :S]
     return ((picked | (k_pos >= (q_pos + 1) // idx.kpool * idx.kpool)) & (k_pos <= q_pos)).where(0.0, -math.inf).cast(x.dtype)

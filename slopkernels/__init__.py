@@ -256,7 +256,7 @@ def _b_gemm(kg:int, ln:int) -> UOp:
   return UOp(Ops.WHERE, src=(cond_fp8, k_fp8_pipe, UOp(Ops.WHERE, src=(cond_zlds, k_zlds, k_f16))))
 
 def _b_flash_decode(rel:bool=False) -> UOp:
-  B, H_KV, G, db, C, nb = _t("B", 1, 64), _t("H_KV", 1, 256), _t("G", 1, 8), _t("d_blks", 1, 8), _t("C", 1, 64), _t("n_blks", 1, 65536)
+  B, H_KV, G, db, C, nb = _t("B", 1, 64), _t("H_KV", 1, 256), _t("G", 1, 16), _t("d_blks", 1, 8), _t("C", 1, 64), _t("n_blks", 1, 65536)
   voff, H, D, vkl, dpp = _t("valid_kv_offset", 0), H_KV * G, db * 64, _v(3 + 2 * rel, "valid_kv_len"), _t("arch", 9, 12) >= 11
   W, E, T, causal = _t("window", 0), _t("extent", 1, 65536) if rel else 1, _t("T", 1, 256), 1 if rel else _t("causal", 0, 1)
   bhkv = B * H_KV
@@ -266,7 +266,7 @@ def _b_flash_decode(rel:bool=False) -> UOp:
   TC = T * c_eff
   b1 = G * (D * 2 + 8)
   b1_d = ((db >= 4) & (G % 2).eq(0)).where(b1 // 2, b1)
-  b1_s = ((db.eq(2) & (G % 4).eq(0) & c_eff.eq(12)).where(b1 // 4, ((db >= 2) & (db <= 4) & (G % 2).eq(0)).where(b1 // 2, b1)))
+  b1_s = ((((db.eq(2) & c_eff.eq(12)) | (G > 8)) & (G % 4).eq(0)).where(b1 // 4, ((db >= 2) & (db <= 4) & (G % 2).eq(0)).where(b1 // 2, b1)))
   w_cap_d = (db.eq(1) | (db >= 4)).where(16, 8)
   w_cap_s = (c_eff >= 24).where(8, 16)
   waves_d = (16 * b1_d <= 65536).where(
@@ -274,30 +274,39 @@ def _b_flash_decode(rel:bool=False) -> UOp:
   waves_s = (16 * b1_s <= 65536).where(
     16, (8 * b1_s <= 65536).where(8, (4 * b1_s <= 65536).where(4, (2 * b1_s <= 65536).where(2, 1)))).minimum(w_cap_s)
   gs_d = ((G % 2).eq(0) & (waves_d >= 2) & (db >= 4)).where(2, 1)
-  gs_s = ((G % 4).eq(0) & (waves_s >= 16) & db.eq(2) & c_eff.eq(12)).where(
+  gs_s = ((G % 4).eq(0) & (waves_s >= 4) & ((db.eq(2) & c_eff.eq(12) & (waves_s >= 16)) | (G > 8))).where(
     4, ((G % 2).eq(0) & (waves_s >= 2) & (db.eq(2) | (db >= 4))).where(2, 1))
   lpt = db.eq(1).where(8, db.eq(2).where(G.eq(1).where(8, 16), 32))
+  mk, tkp = (_t("mask_kpool", 0, 64), _t("mask_tkp", 0, 4096)) if not rel else (None, None)
+  p_idx_d, p_idx_p = (_p(4, (B, T, tkp.maximum(1)), "i32"), _p(5, (B, T, tkp.maximum(1)), "i32")) if tkp is not None else (None, None)
+  comb_vl = _v(3 + rel, "valid_kv_len") + voff
+  if mk is not None and tkp is not None:
+    kp_s = mk.maximum(1)
+    comb_vl = ((mk > 0) & ((comb_vl // kp_s) > tkp)).where(tkp * kp_s + (comb_vl % kp_s), comb_vl)
   k_direct = _amd._amd_flash_attention_decode_partial(
     _p(0, (B, H, T, D), "f32"), None, _p(1, (B, H, T, D), "f16"), _p(2, (2, B, H_KV, nb * 64, D), "f16"),
     valid_kv_len=vkl + voff, d_blks=db, group=G, waves=waves_d, g_split=gs_d, lanes_per_tok=lpt, window=W, causal=causal, dpp=dpp)
   k_part = _amd._amd_flash_attention_decode_partial(
     _p(0, (B, H, TC, D), "f16"), _p(1, (B, H, TC, 2), "f32"), _p(2, (B, H, T, D), "f16"), _p(3, (2, B, H_KV, nb * 64, D), "f16"),
     valid_kv_len=_v(4 + rel, "valid_kv_len") + voff, d_blks=db, group=G, waves=waves_s, g_split=gs_s, lanes_per_tok=lpt, c_cap=c_eff,
-    rel=_p(4, (B, H, T, E), "f32") if rel else None, window=W, causal=causal, dpp=dpp)
+    rel=_p(4, (B, H, T, E), "f32") if rel else None, idx_indices=p_idx_p, mask_kpool=mk, mask_tkp=tkp, window=W, causal=causal, dpp=dpp)
   k_comb4 = _amd._amd_flash_decode_combine(_p(0, (B, H, T, D), "f32"), _p(1, (B, H, TC, D), "f16"), _p(2, (B, H, TC, 2), "f32"),
-                                           valid_kv_len=_v(3 + rel, "valid_kv_len") + voff, c_cap=c_eff, epl=4,
+                                           valid_kv_len=comb_vl, c_cap=c_eff, epl=4,
                                            sink=_p(3, (B, H, T), "f32") if rel else None, causal=causal, dpp=dpp)
   k_comb2 = _amd._amd_flash_decode_combine(_p(0, (B, H, T, D), "f32"), _p(1, (B, H, TC, D), "f16"), _p(2, (B, H, TC, 2), "f32"),
-                                           valid_kv_len=_v(3 + rel, "valid_kv_len") + voff, c_cap=c_eff, epl=2,
+                                           valid_kv_len=comb_vl, c_cap=c_eff, epl=2,
                                            sink=_p(3, (B, H, T), "f32") if rel else None, causal=causal, dpp=dpp)
   partial, stats = UOp.alloc((B, H, TC, D), dtypes.half, slot=0), UOp.alloc((B, H, TC, 2), dtypes.float32, slot=1)
   rel_args, sink_args = ((_p(3, (B, H, T, E), "f32"),), (_p(4, (B, H, T), "f32"),)) if rel else ((), ())
-  cp = k_part.call(partial, stats, _p(1, (B, H, T, D), "f16"), _p(2, (2, B, H_KV, nb * 64, D), "f16"), *rel_args, vkl)
-  k_split = UOp(Ops.WHERE, src=((db % 2).eq(0),
-                                UOp.sink(k_comb4.call(_p(0, (B, H, T, D), "f32"), partial.after(cp), stats.after(cp), *sink_args, vkl)),
-                                UOp.sink(k_comb2.call(_p(0, (B, H, T, D), "f32"), partial.after(cp), stats.after(cp), *sink_args, vkl))))
-  if rel: return k_split
-  return UOp(Ops.WHERE, src=((T.eq(1) & (bhkv >= 32) & G.eq(1)) | C.eq(1), k_direct, k_split))
+  def _mk_split(*extra:UOp) -> UOp:
+    cp = k_part.call(partial, stats, _p(1, (B, H, T, D), "f16"), _p(2, (2, B, H_KV, nb * 64, D), "f16"), *rel_args, vkl, *extra)
+    return UOp(Ops.WHERE, src=((db % 2).eq(0),
+                               UOp.sink(k_comb4.call(_p(0, (B, H, T, D), "f32"), partial.after(cp), stats.after(cp), *sink_args, vkl)),
+                               UOp.sink(k_comb2.call(_p(0, (B, H, T, D), "f32"), partial.after(cp), stats.after(cp), *sink_args, vkl))))
+  if rel: return _mk_split()
+  assert mk is not None and p_idx_d is not None
+  k_split = UOp(Ops.WHERE, src=(mk > 0, _mk_split(p_idx_d), _mk_split(UOp.const(0))))
+  return UOp(Ops.WHERE, src=(mk.eq(0) & ((T.eq(1) & (bhkv >= 32) & G.eq(1)) | C.eq(1)), k_direct, k_split))
 
 def _b_fa(rdna4:bool) -> UOp:
   B, H, H_KV, db, nb, voff = _t("B", 1, 64), _t("H", 1, 256), _t("H_KV", 1, 256), _t("d_blks", 1, 8), _t("n_blks", 1, 65536), _t("valid_kv_offset", 0)

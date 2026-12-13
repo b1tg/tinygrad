@@ -162,7 +162,8 @@ class TestSlopKernelsUIR(unittest.TestCase):
       with self.subTest(group=g):
         q_np = rng.standard_normal((1, g, 1, 64)).astype(np.float16)
         got = _krun("amd_flash_decode", (1, g, 1, 64), dev, _rt(q_np), kv, UOp.const(53),
-                    B=1, H_KV=1, G=g, d_blks=1, n_blks=2, C=2, valid_kv_offset=0, arch=tgt[0], window=0, T=1, causal=1).numpy()
+                    B=1, H_KV=1, G=g, d_blks=1, n_blks=2, C=2, valid_kv_offset=0, arch=tgt[0], window=0, T=1, causal=1,
+                    mask_kpool=0, mask_tkp=0).numpy()
         np.testing.assert_allclose(got, _sdpa_ref(q_np, kv_np, 53), rtol=5e-3, atol=5e-3)
 
   def test_exact_flash_decode_block(self):
@@ -174,7 +175,8 @@ class TestSlopKernelsUIR(unittest.TestCase):
       with self.subTest(sp=sp, window=window, T=T, causal=causal, C=C):
         q_np = rng.standard_normal((1, 3, T, 64)).astype(np.float16)
         got = _krun("amd_flash_decode", (1, 3, T, 64), dev, _rt(q_np), kv, UOp.const(sp),
-                    B=1, H_KV=1, G=3, d_blks=1, n_blks=2, C=C, valid_kv_offset=voff, arch=tgt[0], window=window, T=T, causal=causal).numpy()
+                    B=1, H_KV=1, G=3, d_blks=1, n_blks=2, C=C, valid_kv_offset=voff, arch=tgt[0], window=window, T=T, causal=causal,
+                    mask_kpool=0, mask_tkp=0).numpy()
         ref = np.concatenate([_sdpa_ref(q_np[:, :, t:t+1], kv_np[:, :, :, max(0, sp+voff+causal*t-window if window else 0):],
                                         min(sp+voff+causal*t, window) if window else sp+voff+causal*t) for t in range(T)], axis=2)
         np.testing.assert_allclose(got, ref, rtol=5e-3, atol=5e-3)
@@ -311,7 +313,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     q_np, kv_np = rng.standard_normal((1, 4, 1, 64)).astype(np.float16), rng.standard_normal((2, 1, 2, 128, 64)).astype(np.float16)
     got_fs = _krun("amd_flash_decode", (1, 2, 1, 64), devs, Tensor(q_np).shard(devs, axis=1).realize(), Tensor(kv_np).shard(devs, axis=2).realize(),
                    UOp.const(41), axis=1, B=1, H_KV=1, G=2, d_blks=1, n_blks=2, C=2, valid_kv_offset=0, arch=unwrap(_amd_target())[0],
-                   window=0, T=1, causal=1).numpy()
+                   window=0, T=1, causal=1, mask_kpool=0, mask_tkp=0).numpy()
     np.testing.assert_allclose(got_fs, _sdpa_ref(q_np, kv_np, 41), rtol=5e-3, atol=5e-3)
 
   def test_bench_suite_invariants(self):
@@ -384,7 +386,8 @@ class TestSlopKernelsUIR(unittest.TestCase):
     for g, d in ((1, 64), (2, 128)):
       kv_np, q_np = rng.standard_normal((2, 1, 1, 192, d)).astype(np.float16), rng.standard_normal((1, g, 1, d)).astype(np.float16)
       got = _krun("amd_flash_decode", (1, g, 1, d), dev, _rt(q_np), _rt(kv_np), UOp.const(175),
-                  B=1, H_KV=1, G=g, d_blks=d // 64, n_blks=3, C=1, valid_kv_offset=0, arch=tgt[0], window=0, T=1, causal=1).numpy()
+                  B=1, H_KV=1, G=g, d_blks=d // 64, n_blks=3, C=1, valid_kv_offset=0, arch=tgt[0], window=0, T=1, causal=1,
+                  mask_kpool=0, mask_tkp=0).numpy()
       np.testing.assert_allclose(got, _sdpa_ref(q_np, kv_np, 175), rtol=5e-3, atol=5e-3)
     if tgt[0] in (11, 12):  # D=512 prefill must fit 64KB LDS on RDNA3 & RDNA4
       q512, kv512 = rng.normal(0, 0.2, (1, 2, 32, 512)).astype(np.float16), rng.normal(0, 0.2, (2, 1, 1, 64, 512)).astype(np.float16)
@@ -416,7 +419,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     kv, q, v_dec = _rt(kv_np), _rt(q_np), UOp.variable("valid_kv_len", 1, 128)
     for vl in (1, 65, 127):
       got = _krun("amd_flash_decode", (1, 2, 1, 64), dev, q, kv, v_dec.bind(vl), B=1, H_KV=1, G=2, d_blks=1, n_blks=2, C=2, valid_kv_offset=0,
-                  arch=tgt[0], window=0, T=1, causal=1).numpy()
+                  arch=tgt[0], window=0, T=1, causal=1, mask_kpool=0, mask_tkp=0).numpy()
       np.testing.assert_allclose(got, _sdpa_ref(q_np, kv_np, vl), rtol=5e-3, atol=5e-3)
     if tgt[0] != 9:
       qp_np, v_pre = rng.standard_normal((1, 2, 32, 64)).astype(np.float16), UOp.variable("valid_kv_len", 32, 128)
@@ -613,6 +616,31 @@ class TestSlopKernelsUIR(unittest.TestCase):
           outs.append(blk._attention(x, (UOp.variable("start_pos", 0, 511).bind(504),)).pad_to((1, 16, 64)).clone().numpy()[:, :7])
     self.assertEqual([c.args[0] for c in run_kernel.call_args_list].count("amd_flash_decode_rel"), 1)
     np.testing.assert_allclose(outs[0], outs[1], rtol=1e-3, atol=1e-3)
+
+  def test_sparse_flash_decode(self):
+    self._require_amd()
+    from tinygrad import nn
+    from tinygrad.llm import model as llm_model
+    from tinygrad.llm.model import IndexerConfig, TransformerBlock, TransformerConfig
+    idx_cfg = IndexerConfig(n_heads=4, head_dim=128, top_k=32, kpool=4, norm_eps=1e-6, rope_dim=64, rope_interleave=False, qsa=True)
+    cfg = TransformerConfig(num_blocks=1, dim=128, hidden_dim=128, n_heads=12, n_kv_heads=1, norm_eps=1e-6, vocab_size=32, head_dim=64,
+                            rope_theta=10000.0, rope_dim=64, v_head_dim=64, max_context=128, indexer=idx_cfg, attn_output_gate=True)
+    rng, blk = np.random.default_rng(77), TransformerBlock(cfg)
+    Tensor.realize(*(w.assign(Tensor(rng.standard_normal(w.shape).astype(np.float32) * 0.2)) for w in nn.state.get_parameters(blk)))
+    x = _rt(rng.standard_normal((1, 1, 128)).astype(np.float32))
+    blk._init_state(x)
+    kv0, kg0 = rng.standard_normal((2, 1, 1, 128, 64)).astype(np.float16) * 0.3, rng.standard_normal((1, 128, 128)).astype(np.float16) * 0.3
+    for sp in (15, 95, 97):
+      with self.subTest(sp=sp):
+        outs = []
+        with patch.object(llm_model, "_run_kernel", wraps=llm_model._run_kernel) as run_kernel:
+          for slop in (1, 0):
+            blk.cache_kv, unwrap(blk.indexer).cache_kg = _rt(kv0.copy()), _rt(kg0.copy())
+            with Context(SLOP=slop):
+              outs.append(blk._attend(x, (UOp.variable("start_pos", 0, 127).bind(sp),), None)[0].numpy())
+        called = [c.args[0] for c in run_kernel.call_args_list]
+        self.assertEqual((called.count("amd_indexer_topk"), called.count("amd_flash_decode")), (1, 1))
+        np.testing.assert_allclose(outs[0], outs[1], rtol=5e-3, atol=5e-3)
 
 if __name__ == "__main__":
   unittest.main()

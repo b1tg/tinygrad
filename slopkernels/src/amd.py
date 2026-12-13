@@ -185,8 +185,14 @@ def _amd_f16_gemv_kernel(out:UOp, w:UOp, x:UOp, *, in_blks:UOp, out_features:UOp
 @functools.cache
 def _amd_flash_attention_decode_partial(out:UOp, stats:UOp|None, q:UOp, cache_kv:UOp, *, valid_kv_len:UOp, d_blks:UOp, group:UOp, waves:UOp,
                                         g_split:int|UOp=1, lanes_per_tok:UOp, c_cap:int|UOp=DECODE_C_CAP, rel:UOp|None=None,
+                                        idx_indices:UOp|None=None, mask_kpool:UOp|None=None, mask_tkp:UOp|None=None,
                                         window:UOp|None=None, causal:int|UOp=1, dpp:bool|UOp=True) -> UOp:
   vlen, (_, B, H_KV, max_n, _), T = _unbind(valid_kv_len), cache_kv.shape, q.shape[2]
+  if idx_indices is not None:
+    assert mask_kpool is not None and mask_tkp is not None
+    kp_s, nc_raw = mask_kpool.maximum(1), vlen // mask_kpool.maximum(1)
+    is_sp = (mask_kpool > 0) & (nc_raw > mask_tkp)
+    vlen = is_sp.where(mask_tkp * kp_s + (vlen % kp_s), vlen)
   D, PARTIALS = d_blks * 64, out.shape[2] // T
   single_chunk = stats is None
   Gw, waves_n, toks_per_w = group // g_split, waves // g_split, WARP_SIZE // lanes_per_tok
@@ -224,7 +230,14 @@ def _amd_flash_attention_decode_partial(out:UOp, stats:UOp|None, q:UOp, cache_kv
   def load_into(kb:UOp, vb:UOp, st_idx:UOp, dep:tuple[UOp, ...], masked:bool, rid:int) -> tuple[UOp, UOp]:
     ks_i = st_idx * step_stride + w_tok_id
     vl, w_u = (ks_i < nkv) if masked else None, UOp.range(u32_pl, rid, AxisType.UPCAST)
-    ks_s = kv0 + (vl.where(ks_i, zw) if vl is not None else ks_i)
+    ks_eff = vl.where(ks_i, zw) if vl is not None else ks_i
+    ks_s = kv0 + ks_eff
+    if idx_indices is not None:
+      assert mask_tkp is not None
+      sp_tok = (ks_eff < mask_tkp * kp_s).where(
+        idx_indices[b, tok, (ks_eff // kp_s).minimum(idx_indices.shape[-1] - 1)].load().cast(dtypes.weakint) * kp_s + (ks_eff % kp_s),
+        nc_raw * kp_s + (ks_eff - mask_tkp * kp_s))
+      ks_s = is_sp.where(sp_tok.minimum(max_n - 1), ks_s)
     if vl is None and window is not None: ks_s = ks_s.minimum(max_n - 1)
     vv = kv_u32[v_off_u32 + bh_base + ks_s * row_u32 + w_u].load()
     return (kb.after(kb.after(*dep)[w_u].store(kv_u32[bh_base + ks_s * row_u32 + w_u].load()).end(w_u)),
