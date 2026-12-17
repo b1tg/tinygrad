@@ -1033,7 +1033,7 @@ class Indexer:
   def __call__(self, x:Tensor, q:Tensor, start_pos:StartPos, freqs:Tensor|None=None, index_k:Tensor|None=None, idx_mask:Tensor|None=None) -> Tensor:
     (B, T, _), idx, S = x.shape, self.idx, ssimplify(smax(start_pos) + x.shape[1])
     if index_k is None and hasattr(self, "compressor"): index_k = self.compressor(x, start_pos, unwrap(freqs))  # pooled, roped and cached
-    k = index_k.float() if index_k is not None else self.attn_k(x) if idx.qsa else self.k_norm(self.attn_k(x))
+    k = index_k if index_k is not None else self.attn_k(x) if idx.qsa else self.k_norm(self.attn_k(x))
     iq = self.attn_q_b(q).reshape(B, T, idx.n_heads, idx.head_dim)
     if idx.msa or idx.qsa: iq = self.q_norm(iq)
     if idx.rope_dim:
@@ -1051,10 +1051,18 @@ class Indexer:
     if idx.qsa:
       k, rot = self.k_norm(k.reshape(B, -1, idx.kpool, idx.head_dim).mean(2)), unwrap(freqs)[:self.max_context:idx.kpool]
       k = apply_rope(k[..., :idx.rope_dim].unsqueeze(1), rot, idx.rope_interleave).squeeze(1).cat(k[..., idx.rope_dim:], dim=-1)
-    scores = iq @ k.transpose(-1, -2).unsqueeze(1)
-    if idx.msa:   scores = scores.reshape(B, T, idx.n_heads, scores.shape[-1] // idx.kpool, idx.kpool).max(-1).transpose(1, 2)
-    elif idx.qsa: scores = (scores.relu() * idx.head_dim**-0.5).sum(2).unsqueeze(1)
-    else:         scores = (scores.relu() * (self.proj(x) * (idx.n_heads * idx.head_dim)**-0.5).unsqueeze(-1)).sum(2).unsqueeze(1)
+    if index_k is not None:
+      Tq, P = x.max_shape[1], k.shape[1]
+      kp = k.pad_to((k.shape[0], round_up(k.max_shape[1], 16), idx.head_dim))
+      scores = iq.pad_to((B, Tq, idx.n_heads, idx.head_dim)).cast(k.dtype).contiguous().reshape(B, Tq * idx.n_heads, idx.head_dim).matmul(
+        kp.transpose(-1, -2), dtype=dtypes.float32).contiguous().reshape(B, Tq, idx.n_heads, -1)
+      w = self.proj(x) * (idx.n_heads * idx.head_dim)**-0.5
+      scores = (scores[:, :T].relu() * w.unsqueeze(-1)).sum(2).contiguous().unsqueeze(1)[..., :P]
+    else:
+      scores = iq @ k.transpose(-1, -2).unsqueeze(1)
+      if idx.msa:   scores = scores.reshape(B, T, idx.n_heads, scores.shape[-1] // idx.kpool, idx.kpool).max(-1).transpose(1, 2)
+      elif idx.qsa: scores = (scores.relu() * idx.head_dim**-0.5).sum(2).unsqueeze(1)
+      else:         scores = (scores.relu() * (self.proj(x) * (idx.n_heads * idx.head_dim)**-0.5).unsqueeze(-1)).sum(2).unsqueeze(1)
     # the query sees the top_k/kpool best complete pools and the tokens of its own pool while incomplete (the tail)
     q_pos = Tensor.stack(*(Tensor(p) for p in start_pos)).reshape(-1, 1, 1, 1) + Tensor.arange(T).reshape(1, 1, T, 1)
     k_pos = Tensor.arange(S)
@@ -1206,14 +1214,15 @@ class CompressedAttentionBlock(FFNBlock):
   def _attend(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None) -> tuple[Tensor, Tensor|None]:
     assert len(start_pos) == 1, "independent positions are not supported for compressed attention"
     (pools, index_k), mask = self._pools(x, start_pos), None if self.kv_source is None else idx_mask
+    q_a = self.attn_q_a_norm(self.attn_q_a(x))
     if (ix:=self.indexer) is not None and self.config.max_context > ix.idx.top_k:
-      mask = ix(x, self.attn_q_a_norm(self.attn_q_a(x)), start_pos, self.freqs_cis, index_k, idx_mask)
-    return self._attention(x, start_pos, None if mask is None else mask[:, :1], pools), mask
+      mask = ix(x, q_a, start_pos, self.freqs_cis, index_k, idx_mask)
+    return self._attention(x, start_pos, None if mask is None else mask[:, :1], pools, q_a), mask
 
-  def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None, pools:Tensor|None=None) -> Tensor:
+  def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None, pools:Tensor|None=None, q_a:Tensor|None=None) -> Tensor:
     (B, T, _), cfg, pos, S = x.shape, self.config, start_pos[0], self.config.sliding_window
     freqs = Tensor.stack(*(self.freqs_cis[p:p+T] for p in start_pos))
-    q = self.attn_q_b(self.attn_q_a_norm(self.attn_q_a(x))).reshape(B, T, cfg.n_heads, -1).transpose(1, 2)
+    q = self.attn_q_b(self.attn_q_a_norm(self.attn_q_a(x)) if q_a is None else q_a).reshape(B, T, cfg.n_heads, -1).transpose(1, 2)
     if not cfg.kv_source_layers: q = q.rmsnorm(eps=cfg.norm_eps)
     q, kv = apply_rope(q, freqs, True, True), apply_rope(self.attn_kv_a_norm(self.attn_kv(x)).unsqueeze(1), freqs, True, True)
     window, store = rolling_window(self.cache_kv, kv.squeeze(1), Tensor(pos).eq(0))

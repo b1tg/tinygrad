@@ -1,11 +1,12 @@
 import unittest, math
+from unittest.mock import patch
 import numpy as np
 from tinygrad import Tensor, dtypes, nn, UOp, TinyJit
 from tinygrad.llm.model import (
   GatedDeltaNetBlock, SSMConfig, TransformerBlock, TransformerConfig, MLATransformerBlock, Indexer, IndexerConfig,
   HyperConnection, HCConfig, AttentionResidual, GatedResidual, PLELayer, PLEConfig, Compressor, _verify_draft, _causal_mask, _update_cache,
   _ring_k_pos, apply_rope as apply_rope_new, precompute_freqs_cis, pairwise_topk, short_conv, RelAttnConfig, RelAttentionBlock, DFlashBlock,
-  sink_attention,
+  sink_attention, CompressedAttentionBlock,
 )
 from tinygrad.llm.gguf import GGUFPackedTable
 
@@ -225,6 +226,40 @@ class TestAttention(unittest.TestCase):
     indexer.attn_q_b.weight = indexer.proj.weight = Tensor.ones(1, 2)
     x, keys, candidates = Tensor.ones(1, 1, 2), Tensor([[[6.], [5.]]]), Tensor([[[[False, True]]]])
     np.testing.assert_array_equal(indexer(x, x, (1,), None, keys, candidates.cat(candidates, dim=1)).numpy(), [[[[0, 1]], [[0, 1]]]])
+
+  def test_indexer_fp16_padded(self):
+    # fp16 non-16-aligned index_k with symbolic T < Tq, n_heads=2, head_dim=2: verifies Tq*H reshape, k pad/slice, and fp32 accum (> fp16 max)
+    indexer = Indexer(self._make_config(dim=1, max_context=8, compress_ratios=(1,), indexer=IndexerConfig(n_heads=2, head_dim=2, top_k=1)))
+    indexer.attn_q_b.weight = Tensor.stack(Tensor(120.), Tensor(240.), Tensor(-240.), Tensor(-120.)).reshape(4, 1)
+    indexer.proj.weight = (1 - 2 * Tensor.arange(2)).float().reshape(2, 1)
+    T = UOp.variable("T", 1, 3).bind(2)
+    x = (1 - 2 * Tensor.arange(3)).float().reshape(1, 3, 1)[:, :T]
+    keys = (2 - Tensor.arange(2).reshape(1, 2, 1).eq(Tensor.arange(2)).cast(dtypes.half)) * 120
+    seen: list[Tensor] = []
+    with patch("tinygrad.llm.model.topk_mask", lambda s, k: (seen.append(s), s > 0)[1]):
+      indexer(x, x, (1,), None, keys)
+    np.testing.assert_allclose(seen[0][:, :, :2].numpy(), [[[[36000., 28800.], [28800., 36000.]]]])
+
+  def test_indexer_q_a_reuse(self):
+    # CompressedAttentionBlock._attend computes attn_q_a once and passes the same q_a tensor to indexer and _attention
+    bcfg = self._make_config(dim=2, hidden_dim=1, q_lora_rank=2, n_heads=1, head_dim=2, rope_dim=2, max_context=4, sliding_window=1,
+                             o_groups=1, o_lora_rank=2, compress_ratios=(1,), kv_source_layers=(0,), compress_rope_theta=10000.0,
+                             indexer=IndexerConfig(n_heads=1, head_dim=2, top_k=1))
+    bx = Tensor.empty(1, 1, 2)
+    blk = CompressedAttentionBlock(bcfg, 1, kv_source=object())
+    blk._init_state(bx)
+    pools, idx_k = Tensor.empty(1, 1, 2, dtype=dtypes.half), Tensor.empty(1, 1, 2, dtype=dtypes.half)
+    with (patch.object(blk, "_pools", return_value=(pools, idx_k)),
+          patch.object(blk, "attn_q_a", wraps=blk.attn_q_a) as qa_spy,
+          patch.object(blk, "attn_q_a_norm", wraps=blk.attn_q_a_norm) as norm_spy,
+          patch.object(blk.indexer, "attn_q_b", wraps=blk.indexer.attn_q_b) as ix_qb,
+          patch.object(blk, "attn_q_b", wraps=blk.attn_q_b) as attn_qb):
+      out, mask = blk._attend(bx, (0,), None)
+      self.assertEqual((qa_spy.call_count, norm_spy.call_count), (1, 1))
+      self.assertIs(ix_qb.call_args.args[0], attn_qb.call_args.args[0])
+      ref = blk._attention(bx, (0,), mask[:, :1], pools)
+      self.assertEqual((qa_spy.call_count, norm_spy.call_count), (2, 2))
+      self.assertEqual((out.shape, out.dtype), (ref.shape, ref.dtype))
 
   def test_compressor(self):
     # ratio 4 (overlap): pool j weighs the first half of pool j-1's keys and the second half of its own, tokens 0-1 come from the rolling state
