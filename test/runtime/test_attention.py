@@ -5,7 +5,7 @@ from tinygrad.llm.model import (
   GatedDeltaNetBlock, SSMConfig, TransformerBlock, TransformerConfig, MLATransformerBlock, Indexer, IndexerConfig,
   HyperConnection, HCConfig, AttentionResidual, GatedResidual, PLELayer, PLEConfig, Compressor, _verify_draft, _causal_mask, _update_cache,
   _ring_k_pos, apply_rope as apply_rope_new, precompute_freqs_cis, pairwise_topk, short_conv, RelAttnConfig, RelAttentionBlock, DFlashBlock,
-  sink_attention,
+  sink_attention, topk_idx, topk_mask,
 )
 from tinygrad.llm.gguf import GGUFPackedTable
 
@@ -225,6 +225,13 @@ class TestAttention(unittest.TestCase):
     indexer.attn_q_b.weight = indexer.proj.weight = Tensor.ones(1, 2)
     x, keys, candidates = Tensor.ones(1, 1, 2), Tensor([[[6.], [5.]]]), Tensor([[[[False, True]]]])
     np.testing.assert_array_equal(indexer(x, x, (1,), None, keys, candidates.cat(candidates, dim=1)).numpy(), [[[[0, 1]], [[0, 1]]]])
+
+  def test_topk_idx_inf(self):
+    scores = Tensor([[3., -math.inf, 1., -math.inf]])
+    idx, mask = topk_idx(scores, 3), topk_mask(scores, 3)
+    Tensor.realize(idx, mask)
+    np.testing.assert_array_equal(idx.numpy(), [[0, 2, -1]])
+    np.testing.assert_array_equal(mask.numpy(), [[True, False, True, False]])
 
   def test_compressor(self):
     # ratio 4 (overlap): pool j weighs the first half of pool j-1's keys and the second half of its own, tokens 0-1 come from the rolling state
