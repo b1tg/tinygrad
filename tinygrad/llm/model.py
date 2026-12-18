@@ -26,7 +26,11 @@ def fp8_matmul(x:Tensor, weight:Tensor, scale:Tensor, block_size:tuple[int, int]
   return (partials * x_scale * scale.transpose(-1, -2).repeat_interleave(block_n, -1)[..., None, :n]).sum(-3).cast(x.dtype)
 
 def _default_chunk_size(c:TransformerConfig, dev:str|tuple[str, ...]|None) -> int:
-  if (t := ops.amd_target(dev)) is None or t[0] not in (11, 12) or c.max_context < 512 or c.head_dim % 64 or not 64 <= c.head_dim <= 512: return 32
+  if (t := ops.amd_target(dev)) is None: return 32
+  if t[0] == 9:
+    if not c.compress_ratios or c.max_context > (1 << 19) or (c.indexer_candidates and c.indexer_candidates.top_k_blocks > 4096): return 32
+    return 1024 if c.max_context >= 1024 else 128 if c.max_context >= 128 else 32
+  if t[0] not in (11, 12) or c.max_context < 512 or c.head_dim % 64 or not 64 <= c.head_dim <= 512: return 32
   if (ssm := c.ssm) is not None and ((isinstance(dev, tuple) and ssm.kda) or ssm.state_size % 32
       or not 32 <= ssm.state_size <= 256 or (ssm.inner_size // ssm.time_step_rank) % 4): return 32
   if c.rel_attn is not None: return 256 if c.max_context % 64 == 0 and c.n_heads // c.n_kv_heads <= 8 else 32
@@ -441,6 +445,7 @@ class HyperConnection:
       # sinkhorn: normalize the columns then the rows, alternating, to make comb doubly stochastic
       for i in range(2 * self.iters - 1): comb = comb / (comb.sum(-1 if i % 2 else -2, keepdim=True) + self.eps)
     out, aux = sublayer(weighted_sum(xs, own if pre is None else pre))
+    if (mixed := ops.hc_post_mix(xs, out, post, comb)) is not None: return mixed, aux, None if pre is None else own
     return out.unsqueeze(2) * post.unsqueeze(-1) + (comb.transpose(-1, -2) @ xs), aux, None if pre is None else own
 
 class GroupedRMSNorm:  # x: (B, T, count, dim), w: (count*dim,)
@@ -519,6 +524,24 @@ class FFNBlock:
       self.ffn_up      = Linear(config.dim, config.hidden_dim, bias=False)
       self.ffn_down    = Linear(config.hidden_dim, config.dim, bias=False)
 
+  def _gated_proj(self, g:Linear|ExpertWeights, u:Linear|ExpertWeights, inp:Tensor, sel:Tensor|None=None, contig:bool=False) -> Tensor:
+    c = self.config
+    if (c.swiglu_alpha == 1.0 and c.swiglu_up_bias == 0.0 and c.situ is None and amd_custom_kernels_supported(inp.device)
+        and all(m.use_custom_quant and m.weight_scale_inv is None and m.scale is None
+                and getattr(m, 'bias', None) is None and m.weight.uop.axis is None for m in (g, u))):
+      for m in (g, u):
+        if m.ggml_type is None:
+          m.set_quantized(m.weight) if isinstance(m, Linear) else m.set_quantized()
+          if m.ggml_type is None and isinstance(m, ExpertWeights): m.use_custom_quant = False
+      if (g.ggml_type is not None and g.ggml_type == u.ggml_type and g.packed is not None and u.packed is not None and
+          (act := ops.gated_proj(g.packed, u.packed, inp, g.ggml_type, shape=tuple(int(d) for d in g.weight.shape), sel=sel,
+                                 swiglu_limit=float(self.config.swiglu_limit or 0.0))) is not None): return act
+    if isinstance(g, ExpertWeights) and isinstance(u, ExpertWeights): gate, up = g(unwrap(sel), inp), u(unwrap(sel), inp)
+    elif isinstance(g, Linear) and isinstance(u, Linear): gate, up = g(inp), u(inp)
+    else: raise TypeError
+    act = gated_activation(gate, up, self.config)
+    return act.contiguous() if contig else act
+
   def _feed_forward(self, x:Tensor, tokens:Tensor|None=None) -> Tensor:
     if hasattr(self, 'ffn_down_exps'):
       h = (self.ffn_routed_down(x) if self.config.expert_latent_dim else x).unsqueeze(2)  # (B, T, 1, D) - add expert dim for broadcasting
@@ -528,35 +551,43 @@ class FFNBlock:
       # fast path: without selection bias, normalized SOFTMAX is equivalent to SOFTMAX_WEIGHT
       if gating == ExpertGating.SOFTMAX and bias is None and normalize_topk:
         gating, normalize_topk = ExpertGating.SOFTMAX_WEIGHT, False
-      if   gating == ExpertGating.SOFTMAX_WEIGHT: scores = logits
-      elif gating == ExpertGating.SOFTMAX:        scores = logits.softmax(-1)
-      elif gating == ExpertGating.SIGMOID:        scores = logits.sigmoid()
-      elif gating == ExpertGating.SQRT_SOFTPLUS:  scores = logits.softplus().sqrt()
+      if (self.config.expert_group_count <= 1 and not hasattr(self, 'ffn_gate_tid2eid')
+          and (tk := ops.moe_topk(logits, bias, gating=int(gating), normalize_topk=normalize_topk, k=self.config.num_experts_per_tok,
+                                  scale=self.config.routed_scaling_factor)) is not None):
+        probs, sel = tk
+      else:
+        if   gating == ExpertGating.SOFTMAX_WEIGHT: scores = logits
+        elif gating == ExpertGating.SOFTMAX:        scores = logits.softmax(-1)
+        elif gating == ExpertGating.SIGMOID:        scores = logits.sigmoid()
+        elif gating == ExpertGating.SQRT_SOFTPLUS:  scores = logits.softplus().sqrt()
 
-      route_scores = scores if bias is None else scores + bias
-      if self.config.expert_group_count > 1:
-        groups = route_scores.unflatten(-1, (self.config.expert_group_count, -1))
-        gscore = groups.topk(1 if bias is None else 2)[0].sum(-1)
-        keep = topk_mask(gscore, self.config.expert_group_used)
-        route_scores = keep.unsqueeze(-1).where(groups, -math.inf).flatten(-2)
-      _, sel = pairwise_topk(route_scores, self.config.num_experts_per_tok)
-      if hasattr(self, 'ffn_gate_tid2eid'): sel = self.ffn_gate_tid2eid["weight"][unwrap(tokens)]
-      probs = scores.gather(-1, sel)
-      # SOFTMAX_WEIGHT applies softmax after top-k selection
-      if gating == ExpertGating.SOFTMAX_WEIGHT: probs = probs.softmax(-1)
-      if normalize_topk: probs = probs / probs.sum(axis=-1, keepdim=True)
-      probs = probs * self.config.routed_scaling_factor
-      gate, up = self.ffn_gate_up_exps(sel, h).chunk(2, -1) if self.config.expert_gate_up else (self.ffn_gate_exps(sel, h), self.ffn_up_exps(sel, h))
-      x_down = self.ffn_down_exps(sel, gated_activation(gate, up, self.config).contiguous())  # ([ndev,] B, T, k, D)
+        route_scores = scores if bias is None else scores + bias
+        if self.config.expert_group_count > 1:
+          groups = route_scores.unflatten(-1, (self.config.expert_group_count, -1))
+          gscore = groups.topk(1 if bias is None else 2)[0].sum(-1)
+          keep = topk_mask(gscore, self.config.expert_group_used)
+          route_scores = keep.unsqueeze(-1).where(groups, -math.inf).flatten(-2)
+        _, sel = pairwise_topk(route_scores, self.config.num_experts_per_tok)
+        if hasattr(self, 'ffn_gate_tid2eid'): sel = self.ffn_gate_tid2eid["weight"][unwrap(tokens)]
+        probs = scores.gather(-1, sel)
+        # SOFTMAX_WEIGHT applies softmax after top-k selection
+        if gating == ExpertGating.SOFTMAX_WEIGHT: probs = probs.softmax(-1)
+        if normalize_topk: probs = probs / probs.sum(axis=-1, keepdim=True)
+        probs = probs * self.config.routed_scaling_factor
+      if self.config.expert_gate_up:
+        gate, up = self.ffn_gate_up_exps(sel, h).chunk(2, -1)
+        act_moe = gated_activation(gate, up, self.config).contiguous()
+      else: act_moe = self._gated_proj(self.ffn_gate_exps, self.ffn_up_exps, h, sel, contig=True)
+      x_down = self.ffn_down_exps(sel, act_moe)  # ([ndev,] B, T, k, D)
       out = (x_down * probs.unsqueeze(-1)).sum(axis=-2)  # ([ndev,] B, T, D)
       if out.ndim == x.ndim + 1: out = out.sum(0)
       if self.config.expert_latent_dim: out = self.ffn_routed_up(self.ffn_routed_norm(out))
       if hasattr(self, 'ffn_gate_shexp'):
-        shexp = self.ffn_down_shexp(gated_activation(self.ffn_gate_shexp(x), self.ffn_up_shexp(x), self.config).contiguous())
+        shexp = self.ffn_down_shexp(self._gated_proj(self.ffn_gate_shexp, self.ffn_up_shexp, x, contig=True))
         if hasattr(self, 'ffn_gate_inp_shexp'): shexp = shexp * (x * self.ffn_gate_inp_shexp["weight"]).sum(axis=-1, keepdim=True).sigmoid()
         out = out + shexp
       return out
-    return self.ffn_down(gated_activation(self.ffn_gate(x), self.ffn_up(x), self.config))
+    return self.ffn_down(self._gated_proj(self.ffn_gate, self.ffn_up, x))
 
   # given the token-prefix match, return how much cached state this block can still reuse
   def _reusable_prefix_len(self, prefix_len:int, cached_len:int) -> int: return prefix_len
@@ -819,7 +850,7 @@ class PLELayer:
 
 class Indexer:
   def __init__(self, config:TransformerConfig, compressor:Compressor|None=None):
-    self.idx, self.max_context = (idx:=unwrap(config.indexer)), config.max_context
+    self.idx, self.max_context, self.cand_cfg = (idx:=unwrap(config.indexer)), config.max_context, config.indexer_candidates
     self.attn_q_b = Linear(config.q_lora_rank or config.dim, idx.n_heads * idx.head_dim, bias=False)
     if compressor is not None: self.compressor = compressor
     elif not config.compress_ratios:
@@ -848,6 +879,12 @@ class Indexer:
       if not (idx.qsa or index_k is not None):
         k = apply_rope(k[..., :idx.rope_dim].unsqueeze(1), rot, idx.rope_interleave).squeeze(1).cat(k[..., idx.rope_dim:], dim=-1)
       iq = apply_rope(iq.transpose(1, 2), rot, idx.rope_interleave, index_k is not None).transpose(1, 2)
+    w_proj = None if (idx.msa or idx.qsa) else self.proj(x) * (idx.n_heads * idx.head_dim)**-0.5
+    if index_k is not None and w_proj is not None and len(start_pos) == 1:
+      cand_cfg = idx.candidates or self.cand_cfg
+      if (ret := ops.indexer_topk(iq, index_k, w_proj, start_pos[0], ratio=idx.kpool, k_sel=idx.top_k // idx.kpool, prev_mask=idx_mask,
+                                  cand_top_k=cand_cfg.top_k_blocks if cand_cfg else 0, cand_bs=cand_cfg.block_size if cand_cfg else 0,
+                                  produce_cand=idx.candidates is not None)) is not None: return ret
     if hasattr(self, "compressor_gate"):
       # cache an indexer key and a pooling gate per token, a pool's key is the gate softmax weighted sum of its keys
       kg = k.stack(self.compressor_gate(x), dim=2)  # (B, T, kpool, 2, D)
@@ -861,13 +898,15 @@ class Indexer:
     scores = iq @ k.transpose(-1, -2).unsqueeze(1)
     if idx.msa:   scores = scores.reshape(B, T, idx.n_heads, scores.shape[-1] // idx.kpool, idx.kpool).max(-1).transpose(1, 2)
     elif idx.qsa: scores = (scores.relu() * idx.head_dim**-0.5).sum(2).unsqueeze(1)
-    else:         scores = (scores.relu() * (self.proj(x) * (idx.n_heads * idx.head_dim)**-0.5).unsqueeze(-1)).sum(2).unsqueeze(1)
+    else:         scores = (scores.relu() * unwrap(w_proj).unsqueeze(-1)).sum(2).unsqueeze(1)
     # the query sees the top_k/kpool best complete pools and the tokens of its own pool while incomplete (the tail)
     q_pos = Tensor.stack(*(Tensor(p) for p in start_pos)).reshape(-1, 1, 1, 1) + Tensor.arange(T).reshape(1, 1, T, 1)
     k_pos = Tensor.arange(S)
     scores = ((Tensor.arange(scores.shape[-1]) + 1) * idx.kpool <= q_pos + 1).where(scores, -math.inf)
     if index_k is not None:
       cand = idx_mask[:, 1:] if idx_mask is not None and idx_mask.shape[1] == 2 else None
+      if cand is not None and cand.dtype == dtypes.int32 and self.cand_cfg is not None:
+        cand = ops.idx_to_mask(cand, int(scores.shape[-1]), self.cand_cfg.top_k_blocks, self.cand_cfg.block_size)
       if cand is not None: scores = cand.where(scores, -math.inf)
       picked = topk_mask(scores, idx.top_k // idx.kpool) & (scores > -math.inf)
       if cand is not None: return picked.cat(cand, dim=1)
@@ -1012,24 +1051,37 @@ class CompressedAttentionBlock(FFNBlock):
 
   def _attend(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None) -> tuple[Tensor, Tensor|None]:
     assert len(start_pos) == 1, "independent positions are not supported for compressed attention"
-    (pools, index_k), q_a, mask = self._pools(x, start_pos), self.attn_q_a_norm(self.attn_q_a(x)), None if self.kv_source is None else idx_mask
+    (pools, index_k), mask = self._pools(x, start_pos), None if self.kv_source is None else idx_mask
+    qk = ops.qkv_norm_rope_cache(x, self.attn_q_a, self.attn_q_a_norm.weight, self.attn_kv, self.attn_kv_a_norm.weight, self.freqs_cis,
+                                 self.cache_kv, start_pos[0], rope_dim=self.config.rope_dim, norm_eps=self.attn_q_a_norm.eps,
+                                 kv_eps=self.attn_kv_a_norm.eps, ring=self.ring)
+    q_a, kw = qk if qk is not None else (self.attn_q_a_norm(self.attn_q_a(x)), None)
     if (ix:=self.indexer) is not None and self.config.max_context > ix.idx.top_k:
       mask = ix(x, q_a, start_pos, self.freqs_cis, index_k, idx_mask)
-    return self._attention(x, start_pos, None if mask is None else mask[:, :1], pools, q_a), mask
+    return self._attention(x, start_pos, None if mask is None else mask[:, :1], pools, q_a, kw), (
+      mask.clone() if self.indexer is not None and mask is not None and mask.dtype == dtypes.int32 else mask)
 
-  def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None, pools:Tensor|None=None, q_a:Tensor|None=None) -> Tensor:
+  def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None, pools:Tensor|None=None,
+                 q_a:Tensor|None=None, kw:Tensor|None=None) -> Tensor:
     (B, T, _), cfg, pos, S = x.shape, self.config, start_pos[0], self.config.sliding_window
     assert not self.ring or x.max_shape[1] + S <= self.ring, "chunk too big for the SWA ring cache"
     freqs = Tensor.stack(*(self.freqs_cis[p:p+T] for p in start_pos))
-    q = self.attn_q_b(self.attn_q_a_norm(self.attn_q_a(x)) if q_a is None else q_a).reshape(B, T, cfg.n_heads, -1).transpose(1, 2)
+    q = self.attn_q_b(self.attn_q_a_norm(self.attn_q_a(x)) if q_a is None else q_a).reshape(B, T, cfg.n_heads, -1)
     if not cfg.kv_source_layers: q = q.rmsnorm(eps=cfg.norm_eps)
-    q, kv = apply_rope(q, freqs, True, True), apply_rope(self.attn_kv_a_norm(self.attn_kv(x)).unsqueeze(1), freqs, True, True)
-    kw = _update_cache(self.cache_kv, kv.squeeze(1), start_pos, 1, self.ring)
+    if kw is None: kw = _update_cache(self.cache_kv, apply_rope(self.attn_kv_a_norm(self.attn_kv(x)).unsqueeze(1), freqs, True, True).squeeze(1),
+                                      start_pos, 1, self.ring)
+    src_ix = self.indexer or (self.kv_source.indexer if self.kv_source is not None else None)
+    k_sel = src_ix.idx.top_k // src_ix.idx.kpool if src_ix is not None else 0
+    if (o := ops.compressed_attn(q, kw, pools if self.ratio else None, idx_mask, self.attn_sinks["weight"], self.freqs_cis, pos,
+                                 k_sel=k_sel, sw=S, ratio=self.ratio, rope_dim=cfg.rope_dim)) is not None:
+      return self.attn_output_b(self.attn_output_a(o.reshape(B, T, cfg.o_groups, -1)).reshape(B, T, -1))
+    q = apply_rope(q.transpose(1, 2), freqs, True, True)
     k = (kw if self.ring else _cache_prefix(kw, start_pos, T, 1)).unsqueeze(1)
     mask = unwrap(_causal_mask(x, start_pos, S, k_pos=_ring_k_pos(pos, T, self.ring) if self.ring else None)).expand(B, 1, T, -1)
     if self.ratio:
       k = k.cat(pools:=unwrap(pools).unsqueeze(1), dim=2)  # (B, 1, K+P, Hd): window tokens then all pools
       if idx_mask is None: idx_mask = (Tensor.arange(pools.shape[-2]) + 1) * self.ratio <= Tensor.arange(T).reshape(T, 1) + Tensor(pos) + 1
+      elif idx_mask.dtype == dtypes.int32: idx_mask = ops.idx_to_mask(idx_mask, int(pools.shape[-2]), k_sel)
       mask = mask.cat(idx_mask.where(0.0, -math.inf).expand(B, 1, T, -1), dim=-1)
     cos, sin = freqs.chunk(2, dim=-1)
     o = apply_rope(sink_attention(q, k, k, mask, self.attn_sinks["weight"].reshape(1, -1, 1, 1)), cos.cat(-sin, dim=-1), True, True).transpose(1, 2)
@@ -1182,6 +1234,7 @@ class Transformer:
     self._position_count: int|None = None
     # we specialize the JIT for prefill and rollout
     self.prefill_jit = TinyJit(self.forward)
+    self.prefill_tail_jit = TinyJit(self.forward)
     self.rollout_jit = TinyJit(self.forward)
     if config.dflash is not None:
       assert not self.has_recurrent_block
@@ -1223,7 +1276,9 @@ class Transformer:
     if self._position_count is None: self._position_count = len(start_pos)
     assert len(start_pos) == self._position_count, "position count is fixed for this model"
     positions = tuple(UOp.variable(f"start_pos_{b}", 0, self.max_context-1).bind(p) if isinstance(p, int) else p for b, p in enumerate(start_pos))
-    return (self.prefill_jit if resolve(tokens.shape[1] != 1) else self.rollout_jit)(tokens.contiguous(), temperature, *positions)
+    if not resolve(tokens.shape[1] != 1): jit = self.rollout_jit
+    else: jit = self.prefill_jit if isinstance(tokens.shape[1], int) else self.prefill_tail_jit
+    return jit(tokens.contiguous(), temperature, *positions)
 
   @staticmethod
   def from_gguf(gguf:Tensor|str|pathlib.Path, max_context:int|None=None, realize=bool(getenv("REALIZE", 0)),
@@ -1267,9 +1322,11 @@ class Transformer:
                                                if v is not None}, repeats)
 
     # all float state items should be float16, not float32
+    keep_f32 = (".scale", ".attn_sinks.weight", "_base.weight", "_scale.weight", "exp_probs_b.bias")
     state_dict = {k:v.cast('float16') if getenv("HALF", 1) and dtypes.is_float(v.dtype)
-                  and not (k.startswith('dflash.') and v.dtype == dtypes.bfloat16) and not k.endswith('.scale') else v
+                  and not (k.startswith('dflash.') and v.dtype == dtypes.bfloat16) and not k.endswith(keep_f32) else v
                   for k,v in state_dict.items()}
+    ops.eager_gguf_prep(state_dict, entries, devices)
 
     # some models like Llama 3.2 don't have an output.weight, they just tie to the token_embd.weight
     if 'output.weight' not in state_dict: state_dict['output.weight'] = state_dict['token_embd.weight']
@@ -1541,7 +1598,10 @@ class Transformer:
         n_toks = min(chunk_size, len(tokens) - start_pos)
         for i in self.config.ple.layers if self.config.ple else (): self.blk[i].ple.write_rows(tokens, start_pos, n_toks, chunk_size)
         sp, nt = v_start_pos.bind(start_pos), v_toks.bind(n_toks)
-        if start_pos < prompt_len: inp = Tensor([tokens[start_pos:start_pos+n_toks] + [0] * (chunk_size - n_toks)], dtype="int32")[:, :nt]
+        if start_pos < prompt_len and n_toks == chunk_size and chunk_size > 1:
+          inp = Tensor([tokens[start_pos:start_pos+chunk_size]], dtype="int32")
+        elif start_pos < prompt_len:
+          inp = Tensor([tokens[start_pos:start_pos+n_toks] + [0] * (chunk_size - n_toks)], dtype="int32")[:, :nt]
         else: inp = Tensor([[tokens[-1]]], dtype="int32") if out is None else out
         out = self(inp, (sp,), temp).realize()
         start_pos += n_toks

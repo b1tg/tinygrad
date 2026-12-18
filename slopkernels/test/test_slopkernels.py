@@ -106,7 +106,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     slopkernels.get.cache_clear()
     with patch.object(slopkernels, "graph_rewrite", wraps=slopkernels.graph_rewrite) as rewrite: u = slopkernels.get("cdna_gemm_f16")
     self.assertEqual(rewrite.called, CACHELEVEL < 1)
-    assert u is not None and u.op is Ops.SINK and any(x.is_template for x in u.toposort())
+    assert u is not None and u.op in (Ops.SINK, Ops.WHERE) and any(x.is_template for x in u.toposort())
     self.assertIsNone(slopkernels.get("nonexistent_llm_kernel"))
     # Release mode: slopkernels absent -> loaded & executed directly from disk .uir
     has_amd, got_hc = _amd_target() is not None, None
@@ -114,7 +114,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     llm_ops._get_kernel.cache_clear()
     with patch.dict(sys.modules, {"slopkernels": None}):
       u_rel = llm_ops._load_kernel("cdna_gemm_f16")
-      assert u_rel is not None and u_rel.op is Ops.SINK and any(x.is_template for x in u_rel.toposort())
+      assert u_rel is not None and u_rel.op in (Ops.SINK, Ops.WHERE) and any(x.is_template for x in u_rel.toposort())
       self.assertIsNone(llm_ops._load_kernel("nonexistent_llm_kernel"))
       if has_amd:
         rng = np.random.default_rng(7)
@@ -128,7 +128,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     llm_ops._load_kernel.cache_clear()
     llm_ops._get_kernel.cache_clear()
     self.assertEqual((len(all_uirs), len(list(uir_dir.glob("*.uir")))), (len(slopkernels._BUILDERS), len(all_uirs)))
-    self.assertLess(sum(len(v) for v in all_uirs.values()), 1 << 20)
+    self.assertLess(sum(len(v) for v in all_uirs.values()), 3 << 19)
     for name, uir in all_uirs.items():
       self.assertNotIn("\x1b", uir)
       self.assertIn("addrspace=TEMPLATE", uir)
@@ -665,6 +665,221 @@ class TestSlopKernelsUIR(unittest.TestCase):
           outs.append(blk._attention(x, (UOp.variable("start_pos", 0, 511).bind(504),)).pad_to((1, 16, 64)).clone().numpy()[:, :7])
     self.assertEqual([c.args[0] for c in run_kernel.call_args_list].count("amd_flash_decode_rel"), 1)
     np.testing.assert_allclose(outs[0], outs[1], rtol=1e-3, atol=1e-3)
+
+  def test_exact_moe_topk(self):
+    self._require_amd()
+    from tinygrad.llm import ops as llm_ops
+    from tinygrad.llm.model import ExpertGating, pairwise_topk
+    rng = np.random.default_rng(141)
+    x_np = rng.normal(0, 1.2, (1, 5, 48)).astype(np.float32)
+    b_np = rng.normal(0, 0.3, (48,)).astype(np.float32)
+    x, bias = _rt(x_np), _rt(b_np)
+    for gating in (ExpertGating.SOFTMAX, ExpertGating.SIGMOID, ExpertGating.SOFTMAX_WEIGHT, ExpertGating.SQRT_SOFTPLUS):
+      for use_b, norm_tk in ((False, False), (True, True)):
+        with self.subTest(gating=gating.name, bias=use_b, norm=norm_tk):
+          got = llm_ops.moe_topk(x, bias if use_b else None, gating=int(gating), normalize_topk=norm_tk, k=4, scale=2.5)
+          assert got is not None
+          gp, gs = got[0].numpy(), got[1].numpy()
+          scores = (x if gating == ExpertGating.SOFTMAX_WEIGHT else x.softmax(-1) if gating == ExpertGating.SOFTMAX
+                    else x.sigmoid() if gating == ExpertGating.SIGMOID else x.softplus().sqrt())
+          _, rs = pairwise_topk(scores + bias if use_b else scores, 4)
+          rp = scores.gather(-1, rs)
+          if gating == ExpertGating.SOFTMAX_WEIGHT: rp = rp.softmax(-1)
+          if norm_tk: rp = rp / rp.sum(axis=-1, keepdim=True)
+          rp = rp * 2.5
+          np.testing.assert_array_equal(gs, rs.numpy())
+          np.testing.assert_allclose(gp, rp.numpy(), rtol=2e-3, atol=2e-3)
+
+  def test_exact_hc_post_mix(self):
+    dev, _ = self._require_amd()
+    from tinygrad.llm.model import HCConfig, HyperConnection
+    rng, _, _cfg, _cmp = self._e2e(143)
+    for D in (64, 132):
+      xs_np = rng.normal(0, 0.3, (3, 4, D)).astype(np.float32)
+      out_np = rng.normal(0, 0.3, (3, D)).astype(np.float32)
+      c_np = rng.normal(0, 0.2, (3, 24)).astype(np.float32)
+      got = _krun("amd_hc_post_mix", (3, 4, D), dev, _rt(xs_np), _rt(out_np), _rt(c_np), tokens=3, D=D).numpy()
+      ref = out_np[:, None, :] * c_np[:, 4:8, None] + np.einsum("tks,tkd->tsd", c_np[:, 8:].reshape(3, 4, 4), xs_np)
+      np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-5)
+    hc = HyperConnection(_cfg(hc=HCConfig(count=4, sinkhorn_iters=2, eps=1e-6)))
+    hc.fn.weight = _rt(rng.normal(0, 0.1, tuple(int(d) for d in hc.fn.weight.shape)).astype(np.float32))
+    hc.base["weight"] = _rt(rng.normal(0, 0.1, tuple(int(d) for d in hc.base["weight"].shape)).astype(np.float32))
+    hc.scale["weight"] = Tensor.ones(hc.scale["weight"].shape).realize()
+    xhc = _rt(rng.normal(0, 0.3, (1, 2, 4, 128)).astype(np.float32))
+    _cmp(lambda: hc(xhc, lambda h: (h * 0.5, None))[0])
+
+  def test_exact_cdna_dense_and_grouped(self):
+    dev, tgt = self._require_amd()
+    if tgt[0] != 9: self.skipTest("CDNA required")
+    from gguf import GGMLQuantizationType, dequantize
+    rng, g0 = np.random.default_rng(145), Tensor([0], dtype=dtypes.uint32).realize()
+    w16 = rng.normal(0, 0.05, (48, 128)).astype(np.float16)
+    x_big = (rng.normal(0, 1.0, (16, 128)) * 50000.0).astype(np.float32)
+    got_d = _krun("cdna_dense_f16_gemm", (16, 48), dev, _rt(w16), _rt(x_big), M=16, N=48, K=128).numpy()
+    _close(got_d, x_big @ w16.astype(np.float32).T, 1e-2)
+    w_lg = rng.normal(0, 0.01, (32, 8192)).astype(np.float16)
+    x_lg = (rng.normal(0, 1.0, (1, 8192)) * 50000.0).astype(np.float32)
+    got_1t = _krun("amd_gemv_f16_f32", (1, 32), dev, _rt(w_lg), _rt(x_lg), tokens=1, out_features=32, in_blks=64, val_chunk=4, arch=9).numpy()
+    _close(got_1t, x_lg @ w_lg.astype(np.float32).T, 1e-2)
+    for qt, bsz in ((13, 176), (14, 210)):  # Q5_K, Q6_K grouped GEMM
+      groups, rows, outf, inf = 2, 16, 32, 256
+      raw = rng.integers(0, 256, size=(groups * outf * inf // 256, bsz), dtype=np.uint8)
+      if qt == 13: raw[:, :4] = np.array([0.02, 0.01], dtype=np.float16).view(np.uint8)
+      else: raw[:, 208:210] = np.array([0.02], dtype=np.float16).view(np.uint8)
+      rf, xg = raw.reshape(-1), rng.normal(0, 0.3, (groups * rows, inf)).astype(np.float16)
+      w_ref = dequantize(rf, GGMLQuantizationType(qt)).reshape(groups, outf, inf)
+      got_g = _krun("cdna_gemm_grouped", (groups * rows, outf), dev, _rt(rf), _rt(xg), g0,
+                    qtype=qt, groups=groups, m_tok=rows, out_features=outf, in_features=inf, raw_bytes=len(rf)).numpy()
+      ref_g = np.concatenate([xg[g * rows:(g + 1) * rows].astype(np.float32) @ w_ref[g].T for g in range(groups)], axis=0)
+      _close(got_g, ref_g, 4e-2, 4e-2)
+
+  def test_exact_cdna_quant_and_moe(self):
+    dev, tgt = self._require_amd()
+    if tgt[0] != 9: self.skipTest("CDNA required")
+    from gguf import GGMLQuantizationType, dequantize
+    rng, g0 = np.random.default_rng(147), Tensor([0], dtype=dtypes.uint32).realize()
+    ne, outf, inf = 4, 64, 512
+    wg_u8, wg_ref = _make_q8_0(rng, ne * outf, inf)
+    wu_u8, wu_ref = _make_q8_0(rng, ne * outf, inf)
+    wg_m, wu_m = wg_ref.reshape(ne, outf, inf), wu_ref.reshape(ne, outf, inf)
+    # OOB sel (<0 and >=ne) in CDNA Wave64 GEMV & Q6_K GEMV must return exact 0.0 without page fault
+    sel_oob = np.array([2, -1, 4, 0], dtype=np.int32)
+    xo = rng.normal(0, 0.4, (4, inf)).astype(np.float32)
+    got_w64 = _qgemv(dev, wg_u8, _rt(xo), _rt(sel_oob, dtypes.int32), g0, qtype=8, tokens=4, out_features=outf, in_features=inf,
+                     use_sel=1, arch=9, num_experts=ne).numpy()
+    for i, e in enumerate(sel_oob):
+      if e < 0 or e >= ne: np.testing.assert_array_equal(got_w64[i], 0.0)
+      else: _close(got_w64[i], wg_m[e] @ xo[i], 3e-2, 3e-2)
+    raw6 = rng.integers(0, 256, size=(ne * outf * inf // 256, 210), dtype=np.uint8)
+    raw6[:, 208:210] = np.array([0.02], dtype=np.float16).view(np.uint8)
+    w6_ref = dequantize(raw6.reshape(-1), GGMLQuantizationType(14)).reshape(ne, outf, inf)
+    got_q6 = _qgemv(dev, _rt(raw6.reshape(-1)), _rt(xo), _rt(sel_oob, dtypes.int32), g0, qtype=14, tokens=4, out_features=outf, in_features=inf,
+                    use_sel=1, arch=9, num_experts=ne).numpy()
+    for i, e in enumerate(sel_oob):
+      if e < 0 or e >= ne: np.testing.assert_array_equal(got_q6[i], 0.0)
+      else: _close(got_q6[i], w6_ref[e] @ xo[i], 4e-2, 4e-2)
+    # Fused gate+up+SwiGLU GEMV (with OOB sel & swiglu_limit) and MoE MFMA (bm=16 & bm=32)
+    def _silu_mul(g:np.ndarray, u:np.ndarray, lim:float) -> np.ndarray:
+      gc, uc = np.minimum(g, lim), np.clip(u, -lim, lim)
+      return gc / (1.0 + np.exp(-gc)) * uc
+    got_gu = _krun("cdna_qgemv_gu", (4, outf), dev, wg_u8, _rt(xo), _rt(sel_oob, dtypes.int32), g0, wu_u8,
+                   qtype=8, tokens=4, x_rows=4, out_features=outf, in_features=inf, raw_bytes=int(wg_u8.numel()),
+                   use_sel=1, x_share=1, num_experts=ne, swiglu_limit=3.0).numpy()
+    for i, e in enumerate(sel_oob):
+      if e < 0 or e >= ne: np.testing.assert_array_equal(got_gu[i], 0.0)
+      else: _close(got_gu[i], _silu_mul(wg_m[e] @ xo[i], wu_m[e] @ xo[i], 3.0), 4e-2, 4e-2)
+    for ntok in (32, 64):  # 32 -> bm=16, 64 >= 4*12 -> bm=32
+      xm = rng.normal(0, 0.3, (ntok // 2, inf)).astype(np.float32)
+      sm = rng.integers(0, ne, size=(ntok,), dtype=np.int32)
+      got_m = _krun("cdna_moe_mfma_gu", (ntok, outf), dev, wg_u8, _rt(xm), _rt(sm, dtypes.int32), g0, wu_u8,
+                    qtype=8, tokens=ntok, x_rows=ntok // 2, out_features=outf, in_features=inf, raw_bytes=int(wg_u8.numel()),
+                    x_share=2, num_experts=ne, swiglu_limit=3.0).numpy()
+      ref_m = np.stack([_silu_mul(wg_m[e] @ xm[i // 2], wu_m[e] @ xm[i // 2], 3.0) for i, e in enumerate(sm)])
+      _close(got_m, ref_m, 5e-2, 5e-2)
+
+  def test_exact_cdna_compressed_attn(self):
+    dev, tgt = self._require_amd()
+    if tgt[0] != 9: self.skipTest("CDNA required")
+    from tinygrad import nn
+    from tinygrad.llm.model import CompressedAttentionBlock, IndexerCandsConfig, IndexerConfig, TransformerConfig, precompute_freqs_cis
+    rng = np.random.default_rng(149)
+    # 1) cdna_qkv_norm_rope_cache must not clobber cache[S_win - 1] when pos + t >= S_win
+    S_win, D_q, D_kv = 8, 64, 64
+    cache = _rt(np.full((1, S_win, D_kv), 7.0, dtype=np.float16))
+    freqs = precompute_freqs_cis(32, 32, 10000.0, device=dev).float().contiguous().realize()
+    qn = _krun("cdna_qkv_norm_rope_cache", (1, 4, D_q), dev, _rt(rng.normal(0, 0.3, (1, 4, D_q)).astype(np.float32)),
+               Tensor.ones(D_q, dtype=dtypes.float16).realize(), _rt(rng.normal(0, 0.3, (1, 4, D_kv)).astype(np.float32)),
+               Tensor.ones(D_kv, dtype=dtypes.float16).realize(), freqs, cache, UOp.const(S_win - 1),
+               B=1, T=4, D_q=D_q, D_kv=D_kv, F_len=32, rope_dim=32, S_win=S_win, norm_eps=1e-5, ring=0)
+    qn.realize()
+    c_last = cache.numpy()[0, S_win - 1].copy()
+    cache2 = _rt(np.full((1, S_win, D_kv), 7.0, dtype=np.float16))
+    _krun("cdna_qkv_norm_rope_cache", (1, 1, D_q), dev, _rt(rng.normal(0, 0.3, (1, 1, D_q)).astype(np.float32)),
+          Tensor.ones(D_q, dtype=dtypes.float16).realize(), _rt(np.zeros((1, 1, D_kv), dtype=np.float32)),
+          Tensor.ones(D_kv, dtype=dtypes.float16).realize(), freqs, cache2, UOp.const(S_win),
+          B=1, T=1, D_q=D_q, D_kv=D_kv, F_len=32, rope_dim=32, S_win=S_win, norm_eps=1e-5, ring=0).realize()
+    np.testing.assert_array_equal(cache2.numpy()[0, S_win - 1], 7.0)
+    self.assertTrue(np.all(np.isfinite(c_last)))
+    # 2) CompressedAttentionBlock E2E (SLOP=1 vs SLOP=0): D=64, ratio=0, ratio=2 w/o & w/ indexer, plus ring wrap (max_context=128 -> ring=64)
+    for ratio, idx_cfg, mctx in ((0, None, 64), (2, None, 64), (2, IndexerConfig(n_heads=16, head_dim=32, top_k=8, kpool=2, rope_dim=32), 128)):
+      with self.subTest(ratio=ratio, indexer=idx_cfg is not None, max_context=mctx):
+        cfg = TransformerConfig(num_blocks=1, dim=64, hidden_dim=64, n_heads=16, n_kv_heads=16, head_dim=64, q_lora_rank=64,
+                                o_groups=1, o_lora_rank=64, norm_eps=1e-5, rope_theta=10000.0, rope_dim=32, v_head_dim=64,
+                                max_context=mctx, vocab_size=32, sliding_window=16, compress_ratios=(0, 2), compress_rope_theta=10000.0,
+                                kv_source_layers=(0,), indexer=idx_cfg)
+        x8 = _rt(rng.normal(0, 0.2, (1, 8, 64)).astype(np.float32))
+        x1 = _rt(rng.normal(0, 0.2, (1, 1, 64)).astype(np.float32))
+        w_init = {k: rng.normal(0, 0.1, tuple(int(d) for d in v.shape)).astype(np.float32)
+                  for k, v in nn.state.get_state_dict(CompressedAttentionBlock(cfg, ratio)).items()}
+        outs = []
+        for slop in (1, 0):
+          blk = CompressedAttentionBlock(cfg, ratio)
+          for k, v in nn.state.get_state_dict(blk).items():
+            if k == "attn_q_a_norm.weight": blk.attn_q_a_norm.weight = _rt(w_init[k].astype(np.float16))
+            elif k == "attn_kv_a_norm.weight": blk.attn_kv_a_norm.weight = _rt(w_init[k].astype(np.float16))
+            else: v.assign(Tensor(w_init[k])).realize()
+          with Context(SLOP=slop):
+            blk._init_state(x8)
+            o_pre, _ = blk._attend(x8, (0,), None)
+            o_dec, _ = blk._attend(x1, (8,), None)
+            o_wrap = blk._attend(x1, (70,), None)[0] if mctx > 64 else o_dec
+            outs.append((o_pre.numpy(), o_dec.numpy(), o_wrap.numpy()))
+            if slop == 1 and idx_cfg is not None:
+              # Also verify @function(precompile=True) block lowering with int32 indexer mask handoff
+              bo, bm, _ = blk(x8, (0,), None)
+              bo2, _, _ = blk(x1, (8,), None)
+              Tensor.realize(bo, bm, bo2)
+        _close(outs[0][0], outs[1][0], 3e-2, 3e-2)
+        _close(outs[0][1], outs[1][1], 3e-2, 3e-2)
+        _close(outs[0][2], outs[1][2], 3e-2, 3e-2)
+    # 3) Two-layer candidate-indexer E2E (n_blks > top_k_blocks, SLOP=1 vs SLOP=0): source layer + follower + second indexer
+    cand = IndexerCandsConfig(source_layer=0, top_k_blocks=4, block_size=4)
+    idx0 = IndexerConfig(n_heads=16, head_dim=32, top_k=8, kpool=1, rope_dim=32, candidates=cand)
+    idx2 = IndexerConfig(n_heads=16, head_dim=32, top_k=8, kpool=1, rope_dim=32)
+    cfg_base = dict(num_blocks=3, dim=64, hidden_dim=64, n_heads=16, n_kv_heads=16, head_dim=64, q_lora_rank=64,
+                    o_groups=1, o_lora_rank=64, norm_eps=1e-5, rope_theta=10000.0, rope_dim=32, v_head_dim=64,
+                    max_context=64, vocab_size=32, sliding_window=16, compress_ratios=(1, 1, 1), compress_rope_theta=10000.0,
+                    kv_source_layers=(0,), indexer_candidates=cand)
+    c0, c1, c2 = TransformerConfig(**cfg_base, indexer=idx0), TransformerConfig(**cfg_base, indexer=None), TransformerConfig(**cfg_base, indexer=idx2)
+    x32 = _rt(rng.normal(0, 0.2, (1, 32, 64)).astype(np.float32))
+    x1c = _rt(rng.normal(0, 0.2, (1, 1, 64)).astype(np.float32))
+    b_tpl = [b0 := CompressedAttentionBlock(c0, 1), CompressedAttentionBlock(c1, 1, b0), CompressedAttentionBlock(c2, 1, b0)]
+    w_cands = [{k: rng.normal(0, 0.1, tuple(int(d) for d in v.shape)).astype(np.float32)
+                for k, v in nn.state.get_state_dict(b).items()} for b in b_tpl]
+    c_outs = []
+    for slop in (1, 0):
+      blks = [b0 := CompressedAttentionBlock(c0, 1), CompressedAttentionBlock(c1, 1, b0), CompressedAttentionBlock(c2, 1, b0)]
+      for b, wi in zip(blks, w_cands):
+        for k, v in nn.state.get_state_dict(b).items():
+          if k == "attn_q_a_norm.weight": b.attn_q_a_norm.weight = _rt(wi[k].astype(np.float16))
+          elif k == "attn_kv_a_norm.weight": b.attn_kv_a_norm.weight = _rt(wi[k].astype(np.float16))
+          else: v.assign(Tensor(wi[k])).realize()
+      with Context(SLOP=slop):
+        h, m = x32, None
+        for b in blks: h, m, _ = b(h, (0,), m)
+        h_pre = h.numpy()
+        h, m = x1c, None
+        for b in blks: h, m, _ = b(h, (32,), m)
+        c_outs.append((h_pre, h.numpy()))
+    _close(c_outs[0][0], c_outs[1][0], 4e-2, 4e-2)
+    _close(c_outs[0][1], c_outs[1][1], 4e-2, 4e-2)
+
+  def test_eager_gguf_prep_preserves_quant_and_f16(self):
+    dev, _ = self._require_amd()
+    from tinygrad.llm import ops as llm_ops
+    from tinygrad.llm.gguf import find_packed
+    rng = np.random.default_rng(151)
+    q_raw, _ = _make_q8_0(rng, 16, 64)
+    q_lazy = ggml_data_to_tensor(q_raw, 16 * 64, 8).reshape(16, 64).cast(dtypes.float16)
+    f16_native = _rt(rng.normal(0, 0.1, (16, 64)).astype(np.float16))
+    f32_cast = _rt(rng.normal(0, 0.1, (16, 64)).astype(np.float32)).cast(dtypes.float16)
+    norm_1d = _rt(rng.normal(0, 0.1, (64,)).astype(np.float32)).cast(dtypes.float16)
+    sd = {"q": q_lazy, "f16": f16_native, "cast2d": f32_cast, "n1d": norm_1d}
+    llm_ops.eager_gguf_prep(sd, {}, (dev,))
+    self.assertIsNotNone(find_packed(sd["q"], 64))
+    self.assertIs(sd["f16"].uop, f16_native.uop)
+    self.assertTrue(sd["cast2d"].uop.has_buffer_identity())
+    self.assertTrue(sd["n1d"].uop.has_buffer_identity())
 
 if __name__ == "__main__":
   unittest.main()
