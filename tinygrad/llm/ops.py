@@ -361,7 +361,7 @@ def indexer_topk(iq:Tensor, index_k:Tensor, w_proj:Tensor, pos:int|UOp, *, ratio
   if prev_mask is not None and prev_mask.dtype != dtypes.int32: return None
   cand_idx = (prev_mask[:, 1:, :, :cand_top_k] if not produce_cand and cand_top_k > 0 and prev_mask is not None
               and int(prev_mask.shape[1]) == 2 else None)
-  ik_in = _contig(index_k) if index_k.dtype == dtypes.half else index_k.half().contiguous()
+  ik_in = _contig(index_k.half())
   uc = int(cand_idx is not None)
   cbs = cand_bs if uc else 1
   c_pad = _contig(_pad(cand_idx.squeeze(1), -1)) if cand_idx is not None else Tensor.zeros(B, T_pad, 1, dtype=dtypes.int32, device=iq.device)
@@ -397,7 +397,7 @@ def compressed_attn(q_b:Tensor, kw:Tensor, kp:Tensor|None, mask:Tensor|None, sin
           and int(kw.shape[1]) <= (1 << 20)): return None
   if ratio > 0 and mask is not None and mask.dtype != dtypes.int32: return None
   use_idx = ratio > 0 and mask is not None
-  kp_in = kw if kp is None else (_contig(kp) if kp.dtype == dtypes.half else kp.half().contiguous())
+  kp_in = kw if kp is None else _contig(kp.half())
   if int(kp_in.shape[1]) > (1 << 20): return None
   if use_idx:
     assert mask is not None
