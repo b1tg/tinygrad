@@ -123,12 +123,15 @@ def precompute_freqs_cis(dim: int, end: int, theta: float = 10000.0, device:str|
   freqs = Tensor.arange(end).unsqueeze(dim=1) * freqs.unsqueeze(dim=0)
   return (freqs.cos() * concentration).cat(freqs.sin() * concentration, dim=-1).clone(device)
 
-def gated_activation(gate:Tensor, up:Tensor, config:TransformerConfig) -> Tensor:
-  alpha, limit, up_bias, situ = config.swiglu_alpha, config.swiglu_limit, config.swiglu_up_bias, config.situ
-  if situ is not None: return (gate / situ[0]).tanh() * situ[0] * gate.sigmoid() * (up / situ[1]).tanh() * situ[1]
+def swiglu(gate:Tensor, up:Tensor, alpha:float=1.0, limit:float|None=None, up_bias:float=0.0) -> Tensor:
+  if (out := ops.swiglu(gate, up, alpha=alpha, limit=limit, up_bias=up_bias)) is not None: return out
   if limit is not None and limit > 0: gate, up = gate.clamp(max_=limit), up.clamp(-limit, limit)
   # TODO: remove the need for this contiguous
   return gate * (gate * alpha).sigmoid().contiguous() * (up + up_bias)
+
+def gated_activation(gate:Tensor, up:Tensor, config:TransformerConfig) -> Tensor:
+  if (situ := config.situ) is not None: return (gate / situ[0]).tanh() * situ[0] * gate.sigmoid() * (up / situ[1]).tanh() * situ[1]
+  return swiglu(gate, up, config.swiglu_alpha, config.swiglu_limit, config.swiglu_up_bias)
 
 def apply_rope(x:Tensor, freqs_cis:Tensor, interleaved:bool=False, last:bool=False) -> Tensor:
   # rotates freqs_cis.shape[-1] dims of x: the leading dims by default, the trailing dims if last=True

@@ -666,5 +666,34 @@ class TestSlopKernelsUIR(unittest.TestCase):
     self.assertEqual([c.args[0] for c in run_kernel.call_args_list].count("amd_flash_decode_rel"), 1)
     np.testing.assert_allclose(outs[0], outs[1], rtol=1e-3, atol=1e-3)
 
+  def test_swiglu(self):
+    self._require_amd()
+    from tinygrad.llm.model import Linear, gated_activation
+    rng, _q8, _cfg, _cmp = self._e2e(144)
+    cfg = _cfg(swiglu_alpha=1.702, swiglu_limit=7.0, swiglu_up_bias=1.0)
+    gn_np, un_np = rng.normal(0, 2.0, (1, 16, 64)).astype(np.float32), rng.normal(0, 2.0, (1, 16, 64)).astype(np.float32)
+    tv = UOp.variable("T", 1, 16)
+    g_t, u_t = _rt(gn_np)[:, :tv.bind(5)], _rt(un_np)[:, :tv.bind(5)]
+    with Context(SLOP=1):
+      with Context(ALLOW_DEVICE_USAGE=0): linear, _ = gated_activation(g_t, u_t, cfg).linear_with_externs()
+      self.assertIn("amd_swiglu", {c.src[0].arg.name for c in linear.src if c.src[0].op is Ops.SINK and c.src[0].arg})
+      got = gated_activation(g_t, u_t, cfg).pad_to((1, 16, 64)).numpy()[:, :5]
+    gc, uc = np.minimum(gn_np[:, :5], 7.0), np.clip(un_np[:, :5], -7.0, 7.0)
+    _close(got, gc / (1.0 + np.exp(-gc * 1.702)) * (uc + 1.0), 1e-4, 1e-4)
+    # Strided chunk(2, -1) input (e.g. fused gate_up projection) must materialize cleanly
+    gu_np = rng.normal(0, 1.5, (1, 4, 128)).astype(np.float32)
+    g2, u2 = _rt(gu_np).chunk(2, -1)
+    with Context(SLOP=1): got2 = gated_activation(g2, u2, _cfg()).numpy()
+    _close(got2, gu_np[..., :64] / (1.0 + np.exp(-gu_np[..., :64])) * gu_np[..., 64:], 1e-4, 1e-4)
+    # Quantized FFN prefill: amd_swiglu_f16 feeds linear_quant GEMM directly with 0 cast/copy kernels
+    ffn = type("FFN", (), {k: Linear(128, 128, bias=False) for k in ("g", "u", "d")})()
+    _q8(ffn, "g", "u", "d")
+    x16 = _rt(rng.normal(0, 0.3, (1, 16, 128)).astype(np.float32))
+    with Context(SLOP=1, ALLOW_DEVICE_USAGE=0):
+      lin, _ = ffn.d(gated_activation(ffn.g(x16), ffn.u(x16), _cfg())).linear_with_externs()
+    knames = [c.src[0].arg.name for c in lin.src if c.src[0].op is Ops.SINK and c.src[0].arg]
+    self.assertEqual((len(knames), knames[3]), (5, "amd_swiglu_f16"))
+    _cmp(lambda: ffn.d(gated_activation(ffn.g(x16), ffn.u(x16), _cfg())), 5e-2)
+
 if __name__ == "__main__":
   unittest.main()

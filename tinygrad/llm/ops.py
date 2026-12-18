@@ -56,30 +56,50 @@ def _iq_lut(t:int, dev:str|tuple[str, ...]) -> UOp:
   words = tuple((v >> (32*i)) & 0xffffffff for v in grid for i in range(nw))
   return UOp(Ops.STACK, tuple(UOp.const(w, dtypes.uint32) for w in words)).cast(dtypes.uint32).copy_to_device(dev)
 
+def _is_after(t:Tensor) -> bool:
+  u = t.uop
+  while u.op is Ops.RESHAPE: u = u.src[0]
+  return u.op is Ops.AFTER
+
+def _unshrink(t:Tensor) -> Tensor:
+  u = t.uop
+  if u.op is Ops.STAGE: u = u.src[0]
+  if isinstance(t.numel(), int): return Tensor(u) if _is_after(Tensor(u)) else t
+  while u.op is Ops.RESHAPE: u = u.src[0]
+  if u.op is Ops.SHRINK and tuple(int(s) for s in u.src[0].shape) == tuple(int(s) for s in u.max_shape) and all(a == 0 for a, _ in u.marg):
+    return Tensor(u.src[0]).reshape(t.max_shape)
+  return t.pad_to(t.max_shape)
+
+def _contig(t:Tensor) -> Tensor: return t if _is_after(t) else t.contiguous()
+
 def _unview_float(t:Tensor) -> Tensor:
   # Widening half/bfloat16 to float32 is exact; preserve casts that round or change values.
-  uop = t.uop
+  u0 = t.uop.src[0] if t.uop.op is Ops.STAGE else t.uop
+  uop = u0
   while uop.op is Ops.CAST and uop.dtype == dtypes.float32 and uop.src[0].dtype in (dtypes.half, dtypes.bfloat16): uop = uop.src[0]
-  return Tensor(uop).reshape(t.shape)
+  return t if uop is u0 else Tensor(uop).reshape(t.shape)
 
 def linear_quant(packed:Tensor, x:Tensor, ggml_type:int, *, in_features:int, out_features:int, groups:int=1,
                  shard_axis:int|None=None, bias:Tensor|None=None) -> Tensor|None:
   if ggml_type not in QUANT_SIZES or (target := amd_target(packed.device)) is None: return None
-  xp = x if isinstance(x.numel(), int) else x.pad_to(x.max_shape)
-  dev, x_shape, x_shard = packed.device, tuple(int(d) for d in xp.shape), tuple(int(d) for d in xp.uop.max_shard_shape)
-  x_axis, w_axis, ndev = xp.uop.axis, shard_axis, len(dev) if isinstance(dev, tuple) else 1
-  rows, tokens = int(prod(x_shape[:-2])), int(prod(x_shape)) // in_features
-  out_f, in_f = out_features // groups, x_shard[-1]
-  splits = in_features // in_f
+  dev, x_shape = packed.device, tuple(int(d) for d in x.max_shape)
+  tokens, w_axis, ndev = int(prod(x_shape)) // in_features, shard_axis, len(dev) if isinstance(dev, tuple) else 1
+  out_f = out_features // groups
   local_out = out_f // (ndev if ndev > 1 and w_axis == 0 and groups == 1 else 1)
+  use_gemm = groups == 1 and tokens % 16 == 0 and local_out % 16 == 0
+  xp = _unshrink(_unview_float(x)) if use_gemm else (_unshrink(x) if isinstance(x.numel(), int) else x.pad_to(x.max_shape))
+  x_shard = tuple(int(d) for d in xp.uop.max_shard_shape)
+  x_axis, rows, in_f = xp.uop.axis, int(prod(x_shape[:-2])), x_shard[-1]
+  splits = in_features // in_f
   if (w_axis == 1) != (splits > 1) or (groups > 1 and (w_axis, x_axis) not in ((None, None), (0, len(x_shape) - 2))): return None
   x_in = xp.reshape(rows, groups, -1).permute(1, 0, 2).reshape(groups * rows, in_features) if groups > 1 else xp
   out_axis = 0 if groups > 1 and x_axis is not None else None if w_axis is None else 1 - w_axis
   raw_bytes = int(prod(int(d) for d in packed.uop.max_shard_shape))
-  if groups == 1 and tokens % 16 == 0 and local_out % 16 == 0:
+  if use_gemm:
     arch = "cdna" if target[0] == 9 else "rdna4" if target[0] == 12 else "rdna3"
     out_shape = _shard_shape((splits * tokens, out_f), out_axis, ndev)
-    x_f16 = x_in.half().contiguous().reshape(out_shape[0], in_f) if x_axis is None else x_in.half().contiguous()
+    x_f16 = ((x_in.reshape(out_shape[0], in_f) if x_in.dtype == dtypes.half and _is_after(x_in)
+              else x_in.half().reshape(out_shape[0], in_f).contiguous()) if x_axis is None else x_in.half().contiguous())
     mt = 8 if out_shape[0] % 128 == 0 and out_shape[0] >= 256 else 4 if out_shape[0] % 64 == 0 else 2 if out_shape[0] % 32 == 0 else 1
     vt = x.shape[1] if (out_shape[0] == tokens and x.ndim == 3 and x_shape[0] == 1 and isinstance(x.shape[1], UOp)) else out_shape[0]
     out = _run_kernel(f"{arch}_gemm_f16", out_shape, dev, packed, x_f16, _iq_lut(ggml_type, dev), vt,
@@ -87,7 +107,8 @@ def linear_quant(packed:Tensor, x:Tensor, ggml_type:int, *, in_features:int, out
                       raw_bytes=raw_bytes)
   else:
     x_tokens = int(prod(x_shard[:-1]))
-    x_flat = x_in.float().contiguous().reshape(x_tokens, in_f) if x_in.uop.axis is None else x_in.float().contiguous()
+    x_flat = ((x_in.reshape(x_tokens, in_f) if x_in.dtype == dtypes.float32 and _is_after(x_in)
+               else x_in.float().reshape(x_tokens, in_f).contiguous()) if x_in.uop.axis is None else x_in.float().contiguous())
     out = _run_kernel("amd_gemv_quant_f32", _shard_shape((splits * tokens, out_f), out_axis, ndev), dev, packed, x_flat,
                       (lut := _iq_lut(ggml_type, dev)).bitcast(dtypes.int32), lut, axis=out_axis, qtype=ggml_type,
                       tokens=x_tokens, x_rows=x_tokens, out_features=local_out, in_features=in_f, raw_bytes=raw_bytes,
@@ -139,6 +160,21 @@ def expert_moe(packed:Tensor, weight:Tensor, sel:Tensor, x:Tensor, ggml_type:int
   out = (out.reshape(splits, B, Tm, slots, global_out).sum(0) if splits > 1 else
          out.reshape((ndev, B, Tm, slots, global_out) if ndev > 1 else (B, Tm, slots, global_out)))
   return out if isinstance(T, int) else out[..., :T, :, :]
+
+def swiglu(gate:Tensor, up:Tensor, *, alpha:float, limit:float|None, up_bias:float) -> Tensor|None:
+  if not (amd_target(gate.device) is not None and gate.uop.axis is None and up.uop.axis is None
+          and gate.dtype == up.dtype == dtypes.float32 and gate.ndim in (3, 4) and int(prod(gate.max_shape[2:])) % 4 == 0): return None
+  gp, up_p = _unshrink(gate), _unshrink(up)
+  B, Tm, H = int(gp.shape[0]), int(gp.shape[1]), int(prod(gp.shape[2:]))
+  vt = gate.shape[1] if B == 1 and isinstance(gate.shape[1], UOp) else B * Tm
+  out_f16 = gate.ndim == 3 and (B * Tm) % 16 == 0 and _is_after(gp) and _is_after(up_p)
+  out = _run_kernel("amd_swiglu_f16" if out_f16 else "amd_swiglu", (B * Tm, H), gate.device,
+                    _contig(gp.reshape(B * Tm, H)), _contig(up_p.reshape(B * Tm, H)), vt,
+                    dtype=dtypes.half if out_f16 else dtypes.float32,
+                    tokens=B * Tm, H4=H // 4, alpha=float(alpha), limit=float(limit or 0.0), up_bias=float(up_bias))
+  if out is None: return None
+  out = out.reshape(*gp.shape).shrink_to(*gate.shape)
+  return out.float() if out_f16 else out
 
 def topk_mask(x:Tensor, k:int) -> Tensor|None:
   if not ((tgt := amd_target(x.device)) and x.ndim >= 2 and x.uop.axis is None and x.max_shape[-1] > 16 and k <= 4096): return None

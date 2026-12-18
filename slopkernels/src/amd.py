@@ -180,6 +180,24 @@ def _amd_f16_gemv_kernel(out:UOp, w:UOp, x:UOp, *, in_blks:UOp, out_features:UOp
   return out[t_o, out_row.valid(lane.eq(0))].store(warp_reduce(acc.after(upd)[t_o].load(), full_wave=True, dpp=dpp).cast(out.dtype)).end(
     t_o, lane, wr, rb).sink(arg=KernelInfo(name="linear_f16_gemv", opts_to_apply=()))
 
+@functools.cache
+def _swiglu_kernel(out:UOp, gate:UOp, up:UOp, valid_tokens:UOp, *, alpha:UOp, limit:UOp, up_bias:UOp) -> UOp:
+  tok, H = out.shape
+  assert isinstance(tok, UOp) and isinstance(H, UOp)
+  vtok, n_v4 = _unbind(valid_tokens).minimum(tok).maximum(1), H // 4
+  tok_r, blk = UOp.range(vtok, 0, AxisType.GLOBAL), UOp.range((n_v4 + 127) // 128, 1, AxisType.GLOBAL)
+  wave, lane = UOp.range(4, 2, AxisType.LOCAL), UOp.range(32, -1, AxisType.WARP)
+  idx4 = blk * 128 + wave * 32 + lane
+  ok, idx4_s, has_lim = idx4 < n_v4, idx4.minimum(n_v4 - 1), limit > UOp.const(0.0, dtypes.float32)
+  g4, u4 = _amd_load(gate[tok_r, idx4_s * 4], 4), _amd_load(up[tok_r, idx4_s * 4], 4)
+  def _act(g:UOp, u:UOp) -> UOp:
+    gv = has_lim.where(g.minimum(limit), g)
+    uv = has_lim.where(u.maximum(-limit).minimum(limit), u)
+    return gv * (UOp.const(1.0, dtypes.float32) + _fast_exp2(gv * (alpha * -LOG2E))).reciprocal() * (uv + up_bias)
+  return out.reshape(tok, n_v4, 4)[tok_r, idx4_s.valid(ok)].store(
+    UOp.stack(*(_act(g4[i], u4[i]).cast(out.dtype) for i in range(4)))).end(
+    lane, wave, blk, tok_r).sink(arg=KernelInfo(name="amd_swiglu_f16" if out.dtype == dtypes.half else "amd_swiglu", opts_to_apply=()))
+
 # ******** flash attention decode (wave_g head-split + 16-lane b128 on D=128 + b128 combine) ********
 
 @functools.cache

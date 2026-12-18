@@ -356,6 +356,12 @@ def _b_loop_ctrl() -> UOp:
   ku = _amd._loop_ctrl_update_kernel(p_out, p_h, p_m, _p(3, (tok, R), "f32"), p_wf, p_wg, **kw)
   return UOp.sink(ku.call(p_out, p_h, p_m, z.after(kd.call(z, p_h, p_m, p_wd)), p_wf, p_wg))
 
+def _b_swiglu(odt:str="f32") -> UOp:
+  tok, H = _t("tokens"), _t("H4", 1) * 4
+  return _amd._swiglu_kernel(_p(0, (tok, H), odt), _p(1, (tok, H), "f32"), _p(2, (tok, H), "f32"), _v(3, "valid_tokens"),
+                             alpha=_t("alpha", 0.0, 100.0, dtypes.float32), limit=_t("limit", -1.0, 1e6, dtypes.float32),
+                             up_bias=_t("up_bias", -100.0, 100.0, dtypes.float32))
+
 def _b_indexer_topk() -> UOp:
   rows, N, k, dpp = _t("rows", 1, 65536), _t("N", 1, 1 << 20), _t("k", 1, 4096), _t("arch", 9, 12) >= 11
   return _amd._indexer_topk_kernel(_p(0, (rows, k), "i32"), _p(1, (rows, N), "f32"), _v(2, "n_cols"), k_out=k, dpp=dpp)
@@ -363,6 +369,7 @@ def _b_indexer_topk() -> UOp:
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
   "amd_gemv_quant_f32": _b_qgemv,
+  "amd_swiglu": _b_swiglu, "amd_swiglu_f16": functools.partial(_b_swiglu, "f16"),
   **{f"{a}_gemm_f16": functools.partial(_b_gemm, kg, ln) for a, kg, ln in (("rdna4", 2, 32), ("rdna3", 1, 32), ("cdna", 4, 64))},
   "amd_flash_decode": _b_flash_decode, "amd_flash_decode_rel": functools.partial(_b_flash_decode, True),
   "rdna4_flash_attn": functools.partial(_b_fa, True), "rdna3_flash_attn": functools.partial(_b_fa, False),
