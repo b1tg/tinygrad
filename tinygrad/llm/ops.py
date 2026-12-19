@@ -2,7 +2,7 @@ from __future__ import annotations
 import functools, math, pathlib
 from collections.abc import Callable
 from dataclasses import replace
-from typing import Any, Protocol
+from typing import Protocol
 from tinygrad import Context, Device, Tensor, UOp, dtypes
 from tinygrad.dtype import least_upper_dtype
 from tinygrad.helpers import SLOP, ceildiv, prod
@@ -47,6 +47,46 @@ class _PLEConfigProtocol(Protocol):
   def token_map(self) -> tuple[int, ...]: ...
   @property
   def cut_at_pad(self) -> bool: ...
+
+class _SSMChunkProtocol(Protocol):
+  @property
+  def kda(self) -> bool: ...
+  @property
+  def state_size(self) -> int: ...
+  @property
+  def inner_size(self) -> int: ...
+  @property
+  def time_step_rank(self) -> int: ...
+
+class _IndexerCandsProtocol(Protocol):
+  @property
+  def top_k_blocks(self) -> int: ...
+
+class _ChunkConfigProtocol(Protocol):
+  @property
+  def max_context(self) -> int: ...
+  @property
+  def head_dim(self) -> int: ...
+  @property
+  def n_heads(self) -> int: ...
+  @property
+  def n_kv_heads(self) -> int: ...
+  @property
+  def sliding_window(self) -> int: ...
+  @property
+  def attn_sinks(self) -> bool: ...
+  @property
+  def kv_lora_rank(self) -> int: ...
+  @property
+  def compress_ratios(self) -> tuple[int, ...]: ...
+  @property
+  def indexer(self) -> object: ...
+  @property
+  def indexer_candidates(self) -> _IndexerCandsProtocol|None: ...
+  @property
+  def rel_attn(self) -> object: ...
+  @property
+  def ssm(self) -> _SSMChunkProtocol|None: ...
 
 @functools.cache
 def _amd_target_cached(device:str|tuple[str, ...]|None) -> tuple[int, ...]|None:
@@ -313,8 +353,9 @@ def compressed_attn(q_b:Tensor, kw:Tensor, kp:Tensor|None, mask:Tensor|None, sin
 
 # ***** standardized op contracts (implemented incrementally in backend PRs) *****
 
-def default_chunk_size(config:Any, dev:str|tuple[str, ...]|None) -> int|None:
-  """Return preferred prefill chunk_size for (config, dev), or None to use model.py default."""
+def default_chunk_size(config:_ChunkConfigProtocol, dev:str|tuple[str, ...]|None) -> int|None:
+  """Policy hook: return preferred prefill chunk_size (power of 2, `1 <= ret <= config.max_context`) for (config, dev),
+  or None to fall back to model.py's default."""
   return None
 
 def indexer_topk(iq:Tensor, index_k:Tensor, w_proj:Tensor, pos:int|UOp, *, ratio:int, k_sel:int,

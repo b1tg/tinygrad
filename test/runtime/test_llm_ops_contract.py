@@ -341,11 +341,11 @@ class TestLLMOpsContract(unittest.TestCase):
     for got, ref in zip((o0_pre, o1_pre, o0_dec, o1_dec), refs):
       np.testing.assert_allclose(got.numpy(), ref, rtol=1e-4, atol=1e-5)
     np.testing.assert_allclose(o1_mixed.numpy(), refs[3], rtol=1e-4, atol=1e-5)
-    # Verify Indexer reference safely drops int32 candidate channel when cand_cfg is None
+    # Verify Indexer reference fails loud on int32 candidate mask when cand_cfg is missing
     b1_nocand = CompressedAttentionBlock(replace(cfg1, indexer_candidates=None), ratio=2, kv_source=b0_got)
     b1_nocand._init_state(x_pre)
-    o_nocand, _ = b1_nocand._attend(x_dec, (12,), m0_dec)
-    self.assertEqual(o_nocand.numpy().shape, (1, 2, 16))
+    with self.assertRaises(AssertionError):
+      b1_nocand._attend(x_dec, (12,), m0_dec)
 
   def test_default_chunk_size_contract(self):
     cfg = _base_cfg(max_context=4096)

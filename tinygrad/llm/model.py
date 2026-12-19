@@ -942,10 +942,9 @@ class Indexer:
     if index_k is not None:
       cand = idx_mask[:, 1:] if idx_mask is not None and idx_mask.shape[1] == 2 else None
       if cand is not None and cand.dtype == dtypes.int32:
-        if self.cand_cfg is not None:
-          bs, n_sc = self.cand_cfg.block_size, scores.shape[-1]
-          cand = _idx_to_mask(cand[..., :self.cand_cfg.top_k_blocks], ceildiv(int(n_sc), bs)).repeat_interleave(bs, dim=-1)[..., :n_sc]
-        else: cand = None
+        assert self.cand_cfg is not None, "int32 candidate mask requires indexer_candidates"
+        bs, n_sc = self.cand_cfg.block_size, scores.shape[-1]
+        cand = _idx_to_mask(cand[..., :self.cand_cfg.top_k_blocks], ceildiv(int(n_sc), bs)).repeat_interleave(bs, dim=-1)[..., :n_sc]
       if cand is not None: scores = cand.where(scores, -math.inf)
       if (cand is None and (idx.candidates is None or ceildiv(int(scores.shape[-1]), idx.candidates.block_size) <= idx.candidates.top_k_blocks)
           and (t := ops.amd_target(scores.device)) is not None and t[0] == 9 and scores.max_shape[-2] == 1

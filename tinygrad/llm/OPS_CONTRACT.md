@@ -36,7 +36,7 @@
 
 ---
 
-### B. Standardized New Ops (9 Ops)
+### B. Standardized New Ops (8 Ops)
 
 #### 1. `indexer_topk` — Sparse Indexer Scoring, Candidate Filter/Produce & Top-K
 - **Call site**: `Indexer.__call__`
@@ -51,7 +51,7 @@
   - Returns `int32` indices (`-1` for invalid/padded slots, deterministic lower-index tie-break):
     - `(B, 1, T, k_sel)` when neither producing nor forwarding candidates (or `ceildiv(P, cand_bs) <= cand_top_k`);
     - `(B, 2, T, max(k_sel, cand_top_k))` where row `0[:, :k_sel]` = top-`k_sel` pool indices and row `1[:, :cand_top_k]` = candidate block indices (when producing, current block `((pos + t + 1) // ratio - 1) // cand_bs` is forced to `+inf`).
-  - **Interoperability**: `Indexer.__call__` reference decodes `int32` `prev_mask[:, 1:]` via `_idx_to_mask` (or drops it cleanly to `None` if `self.cand_cfg is None`), and `CompressedAttentionBlock._attend` pre-slices 2-row `int32` masks to `mask[:, :1, :, :k_sel]` before calling `_attention` so both `ops.compressed_attn` and the reference `_idx_to_mask` fallback receive exact width `k_sel`. `_attend` also clones returned `int32` masks for `@function(precompile=True)` assign-graph safety.
+  - **Interoperability**: `Indexer.__call__` reference decodes `int32` `prev_mask[:, 1:]` via `_idx_to_mask` (asserting `self.cand_cfg is not None` so misconfigured candidate consumers fail loud instead of silently dropping filtering), and `CompressedAttentionBlock._attend` pre-slices 2-row `int32` masks to `mask[:, :1, :, :k_sel]` before calling `_attention` (assuming any layer receiving a 2-row `int32` mask owns `self.indexer` or shares a `kv_source` owning `indexer`), so both `ops.compressed_attn` and the reference `_idx_to_mask` fallback receive exact width `k_sel`. `_attend` also clones returned `int32` masks for `@function(precompile=True)` assign-graph safety.
   - Once landed upstream, `master`'s decode-only `ops.topk_indices` shortcut inside `Indexer.__call__` becomes redundant and can be removed in that PR.
 
 #### 2. `qkv_norm_rope_cache` — Fused Q/KV Projection, RMSNorm, RoPE & SWA Cache Update
@@ -147,15 +147,20 @@
   - Writes `n_toks` slots starting at `start_pos` into `table.rows` (allocating `(slots, len(ple.vocab_sizes), table.row_bytes)` uint8 on CPU if absent; must **not** require adding new `__slots__` on `GGUFPackedTable`), byte-identical to `PLELayer.write_rows`.
   - Returns `True` if handled, or `False` without modifying `table`.
 
-#### 9. `default_chunk_size` — Target-Specific Prefill Chunk Size Policy
+---
+
+### C. Target Policy Hook (1 Hook)
+
+#### `default_chunk_size` — Target-Specific Prefill Chunk Size Policy
 - **Call site**: `model.py:_default_chunk_size`
 - **Signature**:
   ```python
-  def default_chunk_size(config:Any, dev:str|tuple[str, ...]|None) -> int|None
+  def default_chunk_size(config:_ChunkConfigProtocol, dev:str|tuple[str, ...]|None) -> int|None
   ```
 - **Contract**:
-  - Returns a positive power-of-2 prefill `chunk_size` (e.g. `1024` on CDNA when compressed-attention prefill & indexer kernels are active), or `None` to use `model.py`'s default (`256` on eligible RDNA3/4 configs, `32` otherwise).
-  - Typed `config:Any` in `ops.py` to avoid circular imports with `model.py`.
+  - Returns a positive power-of-2 prefill `chunk_size` satisfying `1 <= chunk_size <= config.max_context` (e.g. `1024`/`2048` on CDNA when compressed-attention prefill & indexer kernels are active), or `None` to fall back to `model.py`.
+  - Uses read-only `_ChunkConfigProtocol` (no `Any`, zero circular import with `model.py`) so `mypy` validates all config field accesses.
+  - **Consolidation rule**: when implemented upstream, migrate the existing RDNA3/4 heuristics out of `model.py:_default_chunk_size` into `ops.default_chunk_size` as well so target chunk-size policy lives in one place (`model.py` keeps only `return ops.default_chunk_size(c, dev) or 32`).
 
 ---
 
