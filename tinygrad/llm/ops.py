@@ -2,12 +2,51 @@ from __future__ import annotations
 import functools, math, pathlib
 from collections.abc import Callable
 from dataclasses import replace
+from typing import Protocol
 from tinygrad import Context, Device, Tensor, UOp, dtypes
 from tinygrad.dtype import least_upper_dtype
 from tinygrad.helpers import SLOP, ceildiv, prod
-from tinygrad.llm.gguf import QUANT_SIZES
+from tinygrad.llm.gguf import QUANT_SIZES, GGUFPackedTable
 from tinygrad.renderer.cstyle import HIPRenderer
 from tinygrad.uop.ops import Ops, resolve
+
+class _HCProtocol(Protocol):
+  @property
+  def count(self) -> int: ...
+  @property
+  def iters(self) -> int: ...
+  @property
+  def eps(self) -> float: ...
+  @property
+  def norm_eps(self) -> float: ...
+  @property
+  def pre_delayed(self) -> bool: ...
+  @property
+  def fn(self) -> Callable[[Tensor], Tensor]: ...
+  @property
+  def base(self) -> dict[str, Tensor]: ...
+  @property
+  def scale(self) -> dict[str, Tensor]: ...
+
+class _RMSNormProtocol(Protocol):
+  @property
+  def weight(self) -> Tensor|None: ...
+  @property
+  def eps(self) -> float: ...
+
+class _PLEConfigProtocol(Protocol):
+  @property
+  def multipliers(self) -> tuple[int, ...]: ...
+  @property
+  def vocab_sizes(self) -> tuple[int, ...]: ...
+  @property
+  def offset(self) -> int: ...
+  @property
+  def pad(self) -> int: ...
+  @property
+  def token_map(self) -> tuple[int, ...]: ...
+  @property
+  def cut_at_pad(self) -> bool: ...
 
 @functools.cache
 def _amd_target_cached(device:str|tuple[str, ...]|None) -> tuple[int, ...]|None:
@@ -64,6 +103,9 @@ def _unview_float(t:Tensor) -> Tensor:
 
 def linear_quant(packed:Tensor, x:Tensor, ggml_type:int, *, in_features:int, out_features:int, groups:int=1,
                  shard_axis:int|None=None, bias:Tensor|None=None) -> Tensor|None:
+  """Quantized linear projection `x @ dequant(packed).T (+ bias)`.
+  x: (..., [groups,] in_features) with static or symbolic token dims via `x.shape` / `x.max_shape`.
+  Returns (..., [groups,] out_features // groups) matching `Linear._forward`, or None to fall back."""
   if ggml_type not in QUANT_SIZES or (target := amd_target(packed.device)) is None: return None
   xp = x if isinstance(x.numel(), int) else x.pad_to(x.max_shape)
   dev, x_shape, x_shard = packed.device, tuple(int(d) for d in xp.shape), tuple(int(d) for d in xp.uop.max_shard_shape)
@@ -101,6 +143,9 @@ def linear_quant(packed:Tensor, x:Tensor, ggml_type:int, *, in_features:int, out
   return out if bias is None else out + (bias.reshape(groups, -1) if groups > 1 else bias)
 
 def linear_dense(weight:Tensor, x:Tensor, *, bias:Tensor|None=None) -> Tensor|None:
+  """Unquantized linear projection `x @ weight.T (+ bias)` for float16/bf16/f32 weights.
+  weight: (out_features, in_features), x: (..., in_features) with static or symbolic token dims.
+  Returns (..., out_features) in `least_upper_dtype(weight.dtype, x.dtype)`, or None to fall back."""
   if (target := amd_target(weight.device)) is None or not isinstance(x.numel(), int): return None
   out_features, in_features = int(weight.shape[0]), int(weight.shape[1])
   if in_features % 32 != 0: return None
@@ -242,7 +287,12 @@ def gated_delta(q:Tensor, k:Tensor, v:Tensor, beta:Tensor, alpha:Tensor, state_d
                      k_blks=head_k_dim // 32, alpha_k=alpha_k, arch=target[0])
 
 def compressed_attn(q_b:Tensor, kw:Tensor, kp:Tensor|None, mask:Tensor|None, sinks:Tensor, freqs:Tensor,
-                    pos:int|UOp, *, sw:int, ratio:int, rope_dim:int) -> Tensor|None:
+                    pos:int|UOp, *, sw:int, ratio:int, rope_dim:int, k_sel:int=0) -> Tensor|None:
+  """Compressed sliding-window + sparse-pool attention with internal RoPE / inverse-RoPE and attention sinks.
+  q_b: (B, T, H, D) pre-RoPE (T static int or symbolic UOp), kw: (B, S_win, D) roped window KV cache,
+  kp: (B, P, D) roped pool KV cache (or None if ratio == 0), mask: None or (B, 1|2, T, W) int32 pool indices (-1 padded; first k_sel active),
+  sinks: (H,), freqs: (F_len, rope_dim), pos: starting token position.
+  Returns (B, T, H, D) equivalent to `CompressedAttentionBlock._attention`, or None to fall back."""
   if (tgt := amd_target(q_b.device)) is None or tgt[0] != 9 or q_b.uop.axis is not None or q_b.max_shape[1] != 1: return None
   B, _, H, D = (int(s) for s in q_b.max_shape)
   if not (1 <= B <= 64 and 16 <= H <= 256 and H % 16 == 0 and 64 <= D <= 1024 and D % 64 == 0
@@ -252,7 +302,8 @@ def compressed_attn(q_b:Tensor, kw:Tensor, kp:Tensor|None, mask:Tensor|None, sin
   if ratio > 0 and mask is not None and mask.dtype != dtypes.int32: return None
   use_idx = ratio > 0 and mask is not None
   kp_in = kw if kp is None else (kp if kp.dtype == dtypes.half and kp.uop.has_buffer_identity(after_ok=True) else kp.half().contiguous())
-  p_in = mask[:, 0, 0].contiguous() if use_idx and mask is not None else Tensor.zeros(B, 1, dtype=dtypes.int32, device=q_b.device)
+  p_in = ((mask[:, 0, 0, :k_sel] if k_sel > 0 and int(mask.shape[-1]) > k_sel else mask[:, 0, 0]).contiguous()
+          if use_idx and mask is not None else Tensor.zeros(B, 1, dtype=dtypes.int32, device=q_b.device))
   if not (1 <= int(kp_in.shape[1]) <= (1 << 20) and 1 <= int(p_in.shape[-1]) <= 4096): return None
   C = min(4 if ratio == 0 else 16, max(1, (128 if ratio == 0 else 256) // (B * (H // 16))))
   o = _run_kernel("cdna_compressed_attn", (B, H, D), q_b.device, q_b.reshape(B, H, D).float().contiguous(), kw, kp_in, p_in,
@@ -260,3 +311,77 @@ def compressed_attn(q_b:Tensor, kw:Tensor, kp:Tensor|None, mask:Tensor|None, sin
                   B=B, H=H, D=D, S=sw, S_win=int(kw.shape[1]), P=int(kp_in.shape[1]), K_sel=int(p_in.shape[-1]),
                   ratio=ratio, use_idx=int(use_idx), C=C, F_len=int(freqs.shape[0]), rope_dim=rope_dim)
   return None if o is None else o.unsqueeze(1)
+
+# ***** standardized op contracts (implemented incrementally in backend PRs) *****
+
+def indexer_topk(iq:Tensor, index_k:Tensor, w_proj:Tensor, pos:int|UOp, *, ratio:int, k_sel:int,
+                 prev_mask:Tensor|None=None, cand_top_k:int=0, cand_bs:int=0, produce_cand:bool=False) -> Tensor|None:
+  """Sparse indexer scoring + candidate block filtering/production + top-k pool selection.
+  iq: (B, T, H, D) roped indexer query, index_k: (B, P, D) roped pool keys, w_proj: (B, T, H) head weights,
+  pos: starting token position, prev_mask: optional upstream (B, 1|2, T, W) int32/bool mask (row 1 = candidate blocks).
+  Scores: `sum_h(relu(iq @ index_k.T) * w_proj)` masked to causal pools `(p+1)*ratio <= pos+t+1` (and candidate blocks if consuming).
+  Returns int32 indices (-1 for invalid/padded, lower-index tie-break):
+  - (B, 1, T, k_sel) when neither producing nor forwarding candidates (or when `ceildiv(P, cand_bs) <= cand_top_k`)
+  - (B, 2, T, max(k_sel, cand_top_k)) where row 0[:k_sel] = selected pools and row 1[:cand_top_k] = candidate block indices
+    (forcing current block `((pos+t+1)//ratio - 1)//cand_bs` to +inf when producing)."""
+  return None
+
+def qkv_norm_rope_cache(x:Tensor, q_fn:Callable[[Tensor], Tensor], q_nw:Tensor|None, kv_fn:Callable[[Tensor], Tensor], kv_nw:Tensor|None,
+                        freqs:Tensor, cache_kv:Tensor, pos:int|UOp, *, rope_dim:int, q_eps:float, kv_eps:float, ring:int=0,
+                        q_quant:tuple[Tensor, int]|None=None, kv_quant:tuple[Tensor, int]|None=None) -> tuple[Tensor, Tensor]|None:
+  """Fused Q/KV projection + RMSNorm + trailing interleaved RoPE + SWA KV cache update.
+  x: (B, T, D_in), q_nw: (D_q,), kv_nw: (D_kv,), freqs: (F_len, rope_dim), cache_kv: (B, S_win, D_kv),
+  q_quant/kv_quant: optional (packed, ggml_type) enabling fused dual quantized GEMV without Linear reflection.
+  Returns `(q_a, kw)` where `q_a = rmsnorm(q_fn(x), q_nw, q_eps)` and
+  `kw = _update_cache(cache_kv, apply_rope(rmsnorm(kv_fn(x), kv_nw, kv_eps), freqs[pos:pos+T], interleaved=True, last=True), (pos,), 1, ring)`.
+  Must NOT mutate `cache_kv` or call `q_fn`/`kv_fn` with side effects if returning None."""
+  return None
+
+def moe_topk(logits:Tensor, bias:Tensor|None, *, gating:int, normalize_topk:bool, k:int, scale:float,
+             n_groups:int=0, topk_groups:int=0) -> tuple[Tensor, Tensor]|None:
+  """MoE router gating + optional selection bias + optional grouped filtering (when n_groups > 1) + top-k + normalization + scaling.
+  logits: (..., E), bias: (E,) or None (added for selection only, excluded from returned probs),
+  gating: int(ExpertGating) (1=SOFTMAX, 2=SIGMOID, 3=SOFTMAX_WEIGHT, 4=SQRT_SOFTPLUS).
+  Returns `(probs, sel)` of shapes `(..., k)` (float, int32; lower-index tie-break), or None to fall back."""
+  return None
+
+def gated_proj(g_packed:Tensor, u_packed:Tensor, inp:Tensor, ggml_type:int, *, shape:tuple[int, ...],
+               sel:Tensor|None=None, alpha:float=1.0, limit:float=0.0, up_bias:float=0.0) -> Tensor|None:
+  """Fused quantized gate+up projection and SwiGLU activation for dense FFN, shared experts, and routed MoE experts.
+  shape: (out_f, in_f) for Linear (sel=None) or (E, out_f, in_f) for ExpertWeights (sel: (B, T, k) int32, -1 = masked).
+  Equivalent to `gate * sigmoid(gate * alpha) * (up + up_bias)` with optional `limit > 0` clamping `gate <= limit`, `up in [-limit, limit]`.
+  Returns (..., out_f) when sel is None, or ([ndev,] B, T, k, out_f) when sel is provided, or None to fall back."""
+  return None
+
+def expert_moe_down_reduce(packed:Tensor, weight:Tensor, sel:Tensor, probs:Tensor, x:Tensor, ggml_type:int, *,
+                           add:Tensor|None=None) -> Tensor|None:
+  """Fused quantized MoE down-projection + routing-weight reduction + optional residual/shared-expert add.
+  weight: (E, out_f, in_f) metadata view, sel: (B, T, k) int32 (-1 = masked -> 0), probs: (B, T, k),
+  x: ([ndev,] B, T, k, in_f), add: optional (B, T, out_f).
+  Returns (B, T, out_f) equivalent to `sum_s(probs[..., s, None] * (x[..., s] @ W[sel[..., s]].T)) + (add or 0)`
+  (reduced across devices if sharded), or None to fall back."""
+  return None
+
+def hc_block(x:Tensor, hc_attn:_HCProtocol, hc_ffn:_HCProtocol, attn_norm:_RMSNormProtocol, ffn_norm:_RMSNormProtocol,
+             attend_fn:Callable[[Tensor], tuple[Tensor, Tensor|None]], ffn_fn:Callable[[Tensor], Tensor],
+             pre:Tensor|None) -> tuple[Tensor, Tensor|None, Tensor|None]|None:
+  """Fused full-block manifold HyperConnection + pre-sublayer RMSNorm seam around `attend_fn` and `ffn_fn`.
+  x: (B, T, count, D), pre: optional delayed pre-mix coeffs (B, T, count) from the previous block.
+  Returns `(out, idx_mask, next_pre)` equivalent to running `hc_attn` around `attend_fn(attn_norm(h))` followed by
+  `hc_ffn` around `ffn_fn(ffn_norm(h))`.
+  Must return None BEFORE invoking `attend_fn` or `ffn_fn` if unsupported (because `attend_fn` mutates KV caches)."""
+  return None
+
+def ple_gate(x:Tensor, kv:Tensor, gate:Tensor, *, eps:float) -> Tensor|None:
+  """Fused Per-Layer Embedding (PLE) RMSNorm + gated dot-product modulation (non-conv path).
+  x: (B, T, count, D), kv: (B, T, (count + 1) * D) = [k_flat, v], gate: (count, D).
+  Returns (B, T, count, D) = `v.unsqueeze(2) * sigmoid(sign(s) * sqrt(max(|s|, 1e-6)))`
+  where `s = sum_d(rmsnorm(k, eps) * gate * rmsnorm(x, eps)) / sqrt(D)`, or None to fall back."""
+  return None
+
+def ple_write_rows(table:GGUFPackedTable, ple:_PLEConfigProtocol, tokens:list[int], start_pos:int, n_toks:int, slots:int) -> bool:
+  """Accelerated host-side n-gram hash + GGUF table row gather for `PLELayer.write_rows`.
+  Writes `n_toks` token slots starting at `start_pos` into `table.rows` (allocating shape `(slots, len(ple.vocab_sizes), table.row_bytes)`
+  uint8 on CPU if absent), byte-identical to `PLELayer.write_rows` reference.
+  Returns True if handled, or False (without mutating `table`) to fall back."""
+  return False
