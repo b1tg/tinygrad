@@ -30,13 +30,13 @@
 |---|---|---|---|
 | `linear_quant` | `(packed, x, ggml_type, *, in_features, out_features, groups=1, shard_axis=None, bias=None) -> Tensor\|None` | `Linear._forward` | CDNA FP8 MFMA GEMM (`Q5_K`/`Q6_K`/`Q8_0` + Split-K), pipelined FP16 GEMM, grouped zero-permute (`rmg`), Wave64 GEMV row-preload & `steps=1`. **0 `model.py` edits.** |
 | `linear_dense` | `(weight, x, *, bias=None) -> Tensor\|None` | `Linear._forward` | CDNA FP16 dense GEMM for `tokens >= 16` prefill. **0 `model.py` edits.** |
-| `compressed_attn` | `(q_b, kw, kp, mask, sinks, freqs, pos, *, sw, ratio, rope_dim, k_sel=0) -> Tensor\|None` | `CompressedAttentionBlock._attention` | Extend `master` decode-only kernel to 4D prefill (`T >= 1`, static or symbolic) + `k_sel` active slice width + register `bpermute` / 8-half loads. |
+| `compressed_attn` | `(q_b, kw, kp, mask, sinks, freqs, pos, *, sw, ratio, rope_dim) -> Tensor\|None` | `CompressedAttentionBlock._attention` | Extend `master` decode-only kernel to 4D prefill (`T >= 1`, static or symbolic) + register `bpermute` / 8-half loads. `_attend` pre-slices 2-row `int32` masks to `[:k_sel]` so both `compressed_attn` and the reference `_idx_to_mask` fallback receive exact width `k_sel` (**0 signature change**). |
 
 *(Note: `Compressor` has 0 custom Ops and requires 0 changes.)*
 
 ---
 
-### B. Standardized New Ops (8 Ops)
+### B. Standardized New Ops (9 Ops)
 
 #### 1. `indexer_topk` — Sparse Indexer Scoring, Candidate Filter/Produce & Top-K
 - **Call site**: `Indexer.__call__`
@@ -51,7 +51,7 @@
   - Returns `int32` indices (`-1` for invalid/padded slots, deterministic lower-index tie-break):
     - `(B, 1, T, k_sel)` when neither producing nor forwarding candidates (or `ceildiv(P, cand_bs) <= cand_top_k`);
     - `(B, 2, T, max(k_sel, cand_top_k))` where row `0[:, :k_sel]` = top-`k_sel` pool indices and row `1[:, :cand_top_k]` = candidate block indices (when producing, current block `((pos + t + 1) // ratio - 1) // cand_bs` is forced to `+inf`).
-  - **Interoperability**: `Indexer.__call__` reference decodes `int32` `prev_mask[:, 1:]` via `_idx_to_mask`, and `CompressedAttentionBlock._attention` reference decodes `int32` `idx_mask` via `_idx_to_mask`, so fast-path and reference layers compose cleanly.
+  - **Interoperability**: `Indexer.__call__` reference decodes `int32` `prev_mask[:, 1:]` via `_idx_to_mask` (or drops it cleanly to `None` if `self.cand_cfg is None`), and `CompressedAttentionBlock._attend` pre-slices 2-row `int32` masks to `mask[:, :1, :, :k_sel]` before calling `_attention` so both `ops.compressed_attn` and the reference `_idx_to_mask` fallback receive exact width `k_sel`. `_attend` also clones returned `int32` masks for `@function(precompile=True)` assign-graph safety.
   - Once landed upstream, `master`'s decode-only `ops.topk_indices` shortcut inside `Indexer.__call__` becomes redundant and can be removed in that PR.
 
 #### 2. `qkv_norm_rope_cache` — Fused Q/KV Projection, RMSNorm, RoPE & SWA Cache Update
@@ -147,19 +147,29 @@
   - Writes `n_toks` slots starting at `start_pos` into `table.rows` (allocating `(slots, len(ple.vocab_sizes), table.row_bytes)` uint8 on CPU if absent; must **not** require adding new `__slots__` on `GGUFPackedTable`), byte-identical to `PLELayer.write_rows`.
   - Returns `True` if handled, or `False` without modifying `table`.
 
+#### 9. `default_chunk_size` — Target-Specific Prefill Chunk Size Policy
+- **Call site**: `model.py:_default_chunk_size`
+- **Signature**:
+  ```python
+  def default_chunk_size(config:Any, dev:str|tuple[str, ...]|None) -> int|None
+  ```
+- **Contract**:
+  - Returns a positive power-of-2 prefill `chunk_size` (e.g. `1024` on CDNA when compressed-attention prefill & indexer kernels are active), or `None` to use `model.py`'s default (`256` on eligible RDNA3/4 configs, `32` otherwise).
+  - Typed `config:Any` in `ops.py` to avoid circular imports with `model.py`.
+
 ---
 
 ## 3. Explicitly Excluded / Deferred Items
 
 - **Rejected experimental hacks**: `valid_tokens_ctx` / `valid_tokens` / `use_padded_tail`, `ops.is_contig`, `ops.idx_to_mask` (duplicate of `model._idx_to_mask`), `ops.hc_post_mix` (subsumed by `hc_block`).
-- **Separate non-Op PRs**: prefill `_default_chunk_size` tuning, `ret_mask` graph output pruning in `FFNBlock.__call__`, GGUF load-time pre-materialization (`eager_gguf_prep`).
+- **Separate non-Op PRs**: `ret_mask` graph output pruning in `FFNBlock.__call__`, GGUF load-time pre-materialization (`eager_gguf_prep`).
 - **Stage 2 (Multi-GPU)**: `allreduce_q8_4g`, `shard_replicated`, `shexp_input` (to be standardized separately once single-GPU contracts are landed).
 
 ---
 
 ## 4. Recommended Upstream PR Sequence
 
-1. **PR 1 — Compressed Attn Prefill & Indexer**: `indexer_topk` + `compressed_attn(k_sel=...)` (already benchmarked: 128K prefill `15.1x`, decode `4.95x`).
+1. **PR 1 — Compressed Attn Prefill & Indexer**: `indexer_topk` + `compressed_attn` prefill + `default_chunk_size` (already benchmarked: 128K prefill `15.1x`, decode `4.95x`).
 2. **PR 2 — Linear Prefill & Decode Upgrades**: `linear_quant` (FP8 MFMA + Wave64 GEMV) + `linear_dense` (`cdna_dense_f16_gemm`) — **0 `model.py` diff**.
 3. **PR 3 — MoE Suite**: `moe_topk` + `gated_proj` + `expert_moe_down_reduce` (or split into Router+GU / Down-Reduce).
 4. **PR 4 — mHC Seam Fusion**: `hc_block`.

@@ -26,6 +26,7 @@ def fp8_matmul(x:Tensor, weight:Tensor, scale:Tensor, block_size:tuple[int, int]
   return (partials * x_scale * scale.transpose(-1, -2).repeat_interleave(block_n, -1)[..., None, :n]).sum(-3).cast(x.dtype)
 
 def _default_chunk_size(c:TransformerConfig, dev:str|tuple[str, ...]|None) -> int:
+  if (cs := ops.default_chunk_size(c, dev)) is not None: return cs
   if (t := ops.amd_target(dev)) is None or t[0] not in (11, 12) or c.max_context < 512 or c.head_dim % 64 or not 64 <= c.head_dim <= 512: return 32
   if (ssm := c.ssm) is not None and ((isinstance(dev, tuple) and ssm.kda) or ssm.state_size % 32
       or not 32 <= ssm.state_size <= 256 or (ssm.inner_size // ssm.time_step_rank) % 4): return 32
@@ -940,9 +941,11 @@ class Indexer:
     scores = ((Tensor.arange(scores.shape[-1]) + 1) * idx.kpool <= q_pos + 1).where(scores, -math.inf)
     if index_k is not None:
       cand = idx_mask[:, 1:] if idx_mask is not None and idx_mask.shape[1] == 2 else None
-      if cand is not None and cand.dtype == dtypes.int32 and self.cand_cfg is not None:
-        bs, n_sc = self.cand_cfg.block_size, scores.shape[-1]
-        cand = _idx_to_mask(cand[..., :self.cand_cfg.top_k_blocks], ceildiv(int(n_sc), bs)).repeat_interleave(bs, dim=-1)[..., :n_sc]
+      if cand is not None and cand.dtype == dtypes.int32:
+        if self.cand_cfg is not None:
+          bs, n_sc = self.cand_cfg.block_size, scores.shape[-1]
+          cand = _idx_to_mask(cand[..., :self.cand_cfg.top_k_blocks], ceildiv(int(n_sc), bs)).repeat_interleave(bs, dim=-1)[..., :n_sc]
+        else: cand = None
       if cand is not None: scores = cand.where(scores, -math.inf)
       if (cand is None and (idx.candidates is None or ceildiv(int(scores.shape[-1]), idx.candidates.block_size) <= idx.candidates.top_k_blocks)
           and (t := ops.amd_target(scores.device)) is not None and t[0] == 9 and scores.max_shape[-2] == 1
@@ -1098,7 +1101,10 @@ class CompressedAttentionBlock(FFNBlock):
     q_a, kw = qk if qk is not None else (self.attn_q_a_norm(self.attn_q_a(x)), None)
     if (ix:=self.indexer) is not None and self.config.max_context > ix.idx.top_k:
       mask = ix(x, q_a, start_pos, self.freqs_cis, index_k, idx_mask)
-    return self._attention(x, start_pos, None if mask is None else mask[:, :1], pools, q_a, kw), (
+    src_ix = self.indexer or (self.kv_source.indexer if self.kv_source is not None else None)
+    attn_m = None if mask is None else (
+      mask[:, :1, :, :src_ix.idx.top_k // src_ix.idx.kpool] if mask.dtype == dtypes.int32 and mask.shape[1] == 2 and src_ix else mask[:, :1])
+    return self._attention(x, start_pos, attn_m, pools, q_a, kw), (
       mask.clone() if self.indexer is not None and mask is not None and mask.dtype == dtypes.int32 else mask)
 
   def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None, pools:Tensor|None=None,
@@ -1110,10 +1116,8 @@ class CompressedAttentionBlock(FFNBlock):
     if not cfg.kv_source_layers: q = q.rmsnorm(eps=cfg.norm_eps)
     if kw is None: kw = _update_cache(self.cache_kv, apply_rope(self.attn_kv_a_norm(self.attn_kv(x)).unsqueeze(1), freqs, True, True).squeeze(1),
                                       start_pos, 1, self.ring)
-    src_ix = self.indexer or (self.kv_source.indexer if self.kv_source is not None else None)
-    k_sel = src_ix.idx.top_k // src_ix.idx.kpool if src_ix is not None else 0
     if (o := ops.compressed_attn(q, kw, pools if self.ratio else None, idx_mask, self.attn_sinks["weight"], self.freqs_cis, pos,
-                                 sw=S, ratio=self.ratio, rope_dim=cfg.rope_dim, k_sel=k_sel)) is not None:
+                                 sw=S, ratio=self.ratio, rope_dim=cfg.rope_dim)) is not None:
       return self.attn_output_b(self.attn_output_a(o.reshape(B, T, cfg.o_groups, -1)).reshape(B, T, -1))
     q = apply_rope(q.transpose(1, 2), freqs, True, True)
     k = (kw if self.ring else _cache_prefix(kw, start_pos, T, 1)).unsqueeze(1)

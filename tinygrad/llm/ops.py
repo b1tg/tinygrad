@@ -2,7 +2,7 @@ from __future__ import annotations
 import functools, math, pathlib
 from collections.abc import Callable
 from dataclasses import replace
-from typing import Protocol
+from typing import Any, Protocol
 from tinygrad import Context, Device, Tensor, UOp, dtypes
 from tinygrad.dtype import least_upper_dtype
 from tinygrad.helpers import SLOP, ceildiv, prod
@@ -287,10 +287,10 @@ def gated_delta(q:Tensor, k:Tensor, v:Tensor, beta:Tensor, alpha:Tensor, state_d
                      k_blks=head_k_dim // 32, alpha_k=alpha_k, arch=target[0])
 
 def compressed_attn(q_b:Tensor, kw:Tensor, kp:Tensor|None, mask:Tensor|None, sinks:Tensor, freqs:Tensor,
-                    pos:int|UOp, *, sw:int, ratio:int, rope_dim:int, k_sel:int=0) -> Tensor|None:
+                    pos:int|UOp, *, sw:int, ratio:int, rope_dim:int) -> Tensor|None:
   """Compressed sliding-window + sparse-pool attention with internal RoPE / inverse-RoPE and attention sinks.
   q_b: (B, T, H, D) pre-RoPE (T static int or symbolic UOp), kw: (B, S_win, D) roped window KV cache,
-  kp: (B, P, D) roped pool KV cache (or None if ratio == 0), mask: None or (B, 1|2, T, W) int32 pool indices (-1 padded; first k_sel active),
+  kp: (B, P, D) roped pool KV cache (or None if ratio == 0), mask: None or (B, 1, T, K_sel) int32 pool indices (-1 padded),
   sinks: (H,), freqs: (F_len, rope_dim), pos: starting token position.
   Returns (B, T, H, D) equivalent to `CompressedAttentionBlock._attention`, or None to fall back."""
   if (tgt := amd_target(q_b.device)) is None or tgt[0] != 9 or q_b.uop.axis is not None or q_b.max_shape[1] != 1: return None
@@ -302,8 +302,7 @@ def compressed_attn(q_b:Tensor, kw:Tensor, kp:Tensor|None, mask:Tensor|None, sin
   if ratio > 0 and mask is not None and mask.dtype != dtypes.int32: return None
   use_idx = ratio > 0 and mask is not None
   kp_in = kw if kp is None else (kp if kp.dtype == dtypes.half and kp.uop.has_buffer_identity(after_ok=True) else kp.half().contiguous())
-  p_in = ((mask[:, 0, 0, :k_sel] if k_sel > 0 and int(mask.shape[-1]) > k_sel else mask[:, 0, 0]).contiguous()
-          if use_idx and mask is not None else Tensor.zeros(B, 1, dtype=dtypes.int32, device=q_b.device))
+  p_in = mask[:, 0, 0].contiguous() if use_idx and mask is not None else Tensor.zeros(B, 1, dtype=dtypes.int32, device=q_b.device)
   if not (1 <= int(kp_in.shape[1]) <= (1 << 20) and 1 <= int(p_in.shape[-1]) <= 4096): return None
   C = min(4 if ratio == 0 else 16, max(1, (128 if ratio == 0 else 256) // (B * (H // 16))))
   o = _run_kernel("cdna_compressed_attn", (B, H, D), q_b.device, q_b.reshape(B, H, D).float().contiguous(), kw, kp_in, p_in,
@@ -313,6 +312,10 @@ def compressed_attn(q_b:Tensor, kw:Tensor, kp:Tensor|None, mask:Tensor|None, sin
   return None if o is None else o.unsqueeze(1)
 
 # ***** standardized op contracts (implemented incrementally in backend PRs) *****
+
+def default_chunk_size(config:Any, dev:str|tuple[str, ...]|None) -> int|None:
+  """Return preferred prefill chunk_size for (config, dev), or None to use model.py default."""
+  return None
 
 def indexer_topk(iq:Tensor, index_k:Tensor, w_proj:Tensor, pos:int|UOp, *, ratio:int, k_sel:int,
                  prev_mask:Tensor|None=None, cand_top_k:int=0, cand_bs:int=0, produce_cand:bool=False) -> Tensor|None:

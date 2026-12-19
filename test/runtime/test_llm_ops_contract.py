@@ -2,14 +2,14 @@ import itertools, math, unittest
 from dataclasses import replace
 from unittest import mock
 import numpy as np
-from tinygrad import Tensor, dtypes
+from tinygrad import Tensor, dtypes, function
 from tinygrad.helpers import ceildiv
 from tinygrad.llm import ops
 from tinygrad.llm.gguf import GGUFPackedTable
 from tinygrad.llm.model import (
   CompressedAttentionBlock, ExpertGating, HCConfig, IndexerCandsConfig, IndexerConfig,
   PLEConfig, PLELayer, TransformerBlock, TransformerConfig,
-  _idx_to_mask, _update_cache, apply_rope, gated_activation, pairwise_topk, topk_mask,
+  _default_chunk_size, _idx_to_mask, _update_cache, apply_rope, gated_activation, pairwise_topk, topk_mask,
 )
 
 def _base_cfg(**kw) -> TransformerConfig:
@@ -30,6 +30,7 @@ class TestLLMOpsContract(unittest.TestCase):
       called.append(True)
       raise AssertionError("stub must return None before invoking callbacks")
 
+    self.assertIsNone(ops.default_chunk_size(_base_cfg(), "CPU"))
     self.assertIsNone(ops.indexer_topk(Tensor.randn(1, 2, 2, 8), Tensor.randn(1, 8, 8), Tensor.randn(1, 2, 2), 0, ratio=2, k_sel=2))
     self.assertIsNone(ops.qkv_norm_rope_cache(x, fail, Tensor.ones(8), fail, Tensor.ones(8), freqs, cache_kv, 0,
                                               rope_dim=4, q_eps=1e-5, kv_eps=1e-5))
@@ -302,8 +303,8 @@ class TestLLMOpsContract(unittest.TestCase):
         return picked.pad((0, w - k_sel), value=-1).cat(c_idx.pad((0, w - cand_top_k), value=-1), dim=1)
       return picked
 
-    def ca_spy(q_b, kw, kp, mask, sinks, freqs, pos, *, sw, ratio, rope_dim, k_sel=0):
-      ca_calls.append((q_b.shape, None if mask is None else (mask.shape, mask.dtype), k_sel, sw, ratio, rope_dim))
+    def ca_spy(q_b, kw, kp, mask, sinks, freqs, pos, *, sw, ratio, rope_dim):
+      ca_calls.append((q_b.shape, None if mask is None else (mask.shape, mask.dtype), sw, ratio, rope_dim))
       return None  # Let reference _attention decode int32 mask via _idx_to_mask to prove full interoperability!
 
     b0_got, b1_got = make_pair()
@@ -312,13 +313,19 @@ class TestLLMOpsContract(unittest.TestCase):
       b.attn_q_a.packed, b.attn_q_a.ggml_type = Tensor.zeros(1, dtype=dtypes.uint8).realize(), 14
       b.attn_kv.packed, b.attn_kv.ggml_type = Tensor.zeros(1, dtype=dtypes.uint8).realize(), 14
 
+    @function(precompile=True, allow_implicit=True)
+    def _attend_fn(blk:CompressedAttentionBlock, xi:Tensor, pos:int, m:Tensor|None) -> tuple[Tensor, Tensor]:
+      y, om = blk._attend(xi, (pos,), m)
+      assert om is not None
+      return y, om
+
     with mock.patch.object(ops, "qkv_norm_rope_cache", side_effect=qkv_oracle), \
          mock.patch.object(ops, "indexer_topk", side_effect=indexer_oracle), \
          mock.patch.object(ops, "compressed_attn", side_effect=ca_spy):
       o0_pre, m0_pre = b0_got._attend(x_pre, (0,), None)
       o1_pre, _ = b1_got._attend(x_pre, (0,), m0_pre)
-      o0_dec, m0_dec = b0_got._attend(x_dec, (12,), None)
-      o1_dec, _ = b1_got._attend(x_dec, (12,), m0_dec)
+      o0_dec, m0_dec = _attend_fn(b0_got, x_dec, 12, None)
+      o1_dec, _ = _attend_fn(b1_got, x_dec, 12, m0_dec)
       # Also verify mixed fallback: fast producer (int32 2-row mask) -> reference consumer (indexer_topk=None)
       with mock.patch.object(ops, "indexer_topk", return_value=None):
         o1_mixed, _ = b1_got._attend(x_dec, (12,), m0_dec)
@@ -329,10 +336,24 @@ class TestLLMOpsContract(unittest.TestCase):
     self.assertTrue(idx_calls[0][7] and not idx_calls[1][7])  # producer=True then consumer=False
     self.assertEqual(m0_pre.dtype, dtypes.int32)
     self.assertEqual(m0_pre.shape, (1, 2, 12, 3))  # max(k_sel=2, cand_top_k=3) = 3!
-    self.assertTrue(all(c[2] == 2 for c in ca_calls))  # k_sel=2 passed explicitly to compressed_attn
+    self.assertTrue(all(c[1] is not None and c[1][0][-1] == 2 and c[1][1] == dtypes.int32 for c in ca_calls[:4]))  # _attend pre-slices to k_sel=2
+    self.assertEqual(ca_calls[4][1], ((1, 1, 2, 64), dtypes.bool))  # mixed fallback produces bool mask
     for got, ref in zip((o0_pre, o1_pre, o0_dec, o1_dec), refs):
       np.testing.assert_allclose(got.numpy(), ref, rtol=1e-4, atol=1e-5)
     np.testing.assert_allclose(o1_mixed.numpy(), refs[3], rtol=1e-4, atol=1e-5)
+    # Verify Indexer reference safely drops int32 candidate channel when cand_cfg is None
+    b1_nocand = CompressedAttentionBlock(replace(cfg1, indexer_candidates=None), ratio=2, kv_source=b0_got)
+    b1_nocand._init_state(x_pre)
+    o_nocand, _ = b1_nocand._attend(x_dec, (12,), m0_dec)
+    self.assertEqual(o_nocand.numpy().shape, (1, 2, 16))
+
+  def test_default_chunk_size_contract(self):
+    cfg = _base_cfg(max_context=4096)
+    with mock.patch.object(ops, "default_chunk_size", return_value=1024) as spy:
+      self.assertEqual(_default_chunk_size(cfg, "CPU"), 1024)
+      spy.assert_called_once_with(cfg, "CPU")
+    with mock.patch.object(ops, "default_chunk_size", return_value=None):
+      self.assertEqual(_default_chunk_size(cfg, "CPU"), 32)
 
 if __name__ == "__main__":
   unittest.main()
