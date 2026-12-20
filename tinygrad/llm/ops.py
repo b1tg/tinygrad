@@ -7,7 +7,7 @@ from tinygrad.dtype import least_upper_dtype
 from tinygrad.helpers import SLOP, ceildiv, prod
 from tinygrad.llm.gguf import QUANT_SIZES
 from tinygrad.renderer.cstyle import HIPRenderer
-from tinygrad.uop.ops import Ops, resolve
+from tinygrad.uop.ops import AxisType, Ops, resolve
 
 @functools.cache
 def _amd_target_cached(device:str|tuple[str, ...]|None) -> tuple[int, ...]|None:
@@ -65,7 +65,7 @@ def _unview_float(t:Tensor) -> Tensor:
 def linear_quant(packed:Tensor, x:Tensor, ggml_type:int, *, in_features:int, out_features:int, groups:int=1,
                  shard_axis:int|None=None, bias:Tensor|None=None) -> Tensor|None:
   if ggml_type not in QUANT_SIZES or (target := amd_target(packed.device)) is None: return None
-  xp = x if isinstance(x.numel(), int) else x.pad_to(x.max_shape)
+  xp = x.pad_to(x.max_shape)
   dev, x_shape, x_shard = packed.device, tuple(int(d) for d in xp.shape), tuple(int(d) for d in xp.uop.max_shard_shape)
   x_axis, w_axis, ndev = xp.uop.axis, shard_axis, len(dev) if isinstance(dev, tuple) else 1
   rows, tokens = int(prod(x_shape[:-2])), int(prod(x_shape)) // in_features
@@ -73,30 +73,46 @@ def linear_quant(packed:Tensor, x:Tensor, ggml_type:int, *, in_features:int, out
   splits = in_features // in_f
   local_out = out_f // (ndev if ndev > 1 and w_axis == 0 and groups == 1 else 1)
   if (w_axis == 1) != (splits > 1) or (groups > 1 and (w_axis, x_axis) not in ((None, None), (0, len(x_shape) - 2))): return None
-  x_in = xp.reshape(rows, groups, -1).permute(1, 0, 2).reshape(groups * rows, in_features) if groups > 1 else xp
+  local_grp = groups // (ndev if ndev > 1 and w_axis == 0 else 1) if groups > 1 else 1
+  cdna_grp = (groups > 1 and target[0] == 9 and 16 <= rows <= 65536 and rows % 16 == 0 and local_out % 16 == 0 and in_f % 256 == 0
+              and ggml_type in (8, 12, 13, 14, 16, 19) and local_grp <= 64)
+  grp_sh = cdna_grp and x_axis is not None
+  sh_rng = UOp.range(ndev, 0, AxisType.DEVICE) if grp_sh else None
+  if grp_sh:
+    assert sh_rng is not None and x_axis is not None
+    x_in = Tensor(xp.uop._shard(x_axis, sh_rng).reshape((rows * local_grp, in_f)).unshard(0, sh_rng))
+  elif groups > 1:
+    x_in = (xp if cdna_grp or rows == 1 else xp.reshape(rows, groups, -1).permute(1, 0, 2)).reshape(groups * rows, in_features)
+  else: x_in = xp
   out_axis = 0 if groups > 1 and x_axis is not None else None if w_axis is None else 1 - w_axis
   raw_bytes = int(prod(int(d) for d in packed.uop.max_shard_shape))
-  if groups == 1 and tokens % 16 == 0 and local_out % 16 == 0:
+  out_shape = _shard_shape((splits * tokens, out_f), out_axis, ndev)
+  sym_t = x.ndim == (4 if groups > 1 else 3) and x_shape[0] == 1 and isinstance(x.shape[1], UOp) and (groups > 1 or out_shape[0] == tokens)
+  vt: int|UOp = x.shape[1] if sym_t else (rows if groups > 1 else out_shape[0])
+  if (groups == 1 and tokens % 16 == 0 and local_out % 16 == 0) or cdna_grp:
     arch = "cdna" if target[0] == 9 else "rdna4" if target[0] == 12 else "rdna3"
-    out_shape = _shard_shape((splits * tokens, out_f), out_axis, ndev)
-    x_f16 = x_in.half().contiguous().reshape(out_shape[0], in_f) if x_axis is None else x_in.half().contiguous()
-    mt = 8 if out_shape[0] % 128 == 0 and out_shape[0] >= 256 else 4 if out_shape[0] % 64 == 0 else 2 if out_shape[0] % 32 == 0 else 1
-    vt = x.shape[1] if (out_shape[0] == tokens and x.ndim == 3 and x_shape[0] == 1 and isinstance(x.shape[1], UOp)) else out_shape[0]
+    x_f16 = x_in.half().contiguous().reshape(out_shape[0], in_f) if x_axis is None and groups == 1 else x_in.half().contiguous()
+    m_eff = rows if groups > 1 else out_shape[0]
+    mt = 8 if m_eff % 128 == 0 and m_eff >= 256 else 4 if m_eff % 64 == 0 else 2 if m_eff % 32 == 0 else 1
     out = _run_kernel(f"{arch}_gemm_f16", out_shape, dev, packed, x_f16, _iq_lut(ggml_type, dev), vt,
-                      axis=out_axis, qtype=ggml_type, m_blks=out_shape[0] // (mt * 16), m_tiles=mt, out_features=local_out, in_features=in_f,
-                      raw_bytes=raw_bytes)
+                      axis=out_axis, qtype=ggml_type, m_blks=m_eff // (mt * 16), m_tiles=mt, out_features=local_out, in_features=in_f,
+                      raw_bytes=raw_bytes, **({"groups": local_grp} if arch == "cdna" else {}))
   else:
     x_tokens = int(prod(x_shard[:-1]))
     x_flat = x_in.float().contiguous().reshape(x_tokens, in_f) if x_in.uop.axis is None else x_in.float().contiguous()
-    out = _run_kernel("amd_gemv_quant_f32", _shard_shape((splits * tokens, out_f), out_axis, ndev), dev, packed, x_flat,
+    out = _run_kernel("amd_gemv_quant_f32", out_shape, dev, packed, x_flat,
                       (lut := _iq_lut(ggml_type, dev)).bitcast(dtypes.int32), lut, axis=out_axis, qtype=ggml_type,
                       tokens=x_tokens, x_rows=x_tokens, out_features=local_out, in_features=in_f, raw_bytes=raw_bytes,
                       group_rows=rows if groups > 1 else 0, use_sel=0, x_share=1, ndev=1,
                       arch=target[0] if isinstance(x.numel(), int) else 0, num_experts=0)
   if out is None: return None
   if splits > 1: out = out.reshape(splits, tokens, out_f).sum(0)
-  if groups > 1: out = out.reshape(groups, rows, out_f).permute(1, 0, 2)
-  out = out.reshape(*x_shape[:-1], out_f)
+  if grp_sh:
+    assert sh_rng is not None and x_axis is not None
+    out = Tensor(out.uop._shard(0, sh_rng).reshape((*x_shape[:-2], local_grp, out_f)).unshard(x_axis, sh_rng))
+  else:
+    if groups > 1 and rows > 1 and not cdna_grp: out = out.reshape(groups, rows, out_f).permute(1, 0, 2)
+    out = out.reshape(*x_shape[:-1], out_f)
   if not isinstance(x.numel(), int): out = out.shrink(tuple((0, s) for s in (*x.shape[:-1], out_f)))
   return out if bias is None else out + (bias.reshape(groups, -1) if groups > 1 else bias)
 

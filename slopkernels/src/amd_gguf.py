@@ -2813,6 +2813,28 @@ _CDNA_MOE_QUANTS = (Q8_0, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ1_S)
 def _ld_u32_a2(rq_u16:UOp, off:UOp) -> UOp:
   return _nat("({{ unsigned int _v; __builtin_memcpy(&_v, (const void*)({0}), 4); _v; }})", dtypes.uint32, rq_u16[off], inline=False)
 
+def _pin_b2(b0:UOp, b1:UOp, *deps:UOp) -> tuple[UOp, UOp]:
+  buf = UOp.alloc((8,), dtypes.half, addrspace=AddrSpace.REG)
+  st = buf.after(*deps)
+  done = UOp.group(*(st[j].store(b0[j]) for j in range(4)), *(st[4 + j].store(b1[j]) for j in range(4)))
+  br = buf.after(done)
+  return UOp.stack(*(br[j].load() for j in range(4))), UOp.stack(*(br[4 + j].load() for j in range(4)))
+
+def _cdna_grid_lds(grid:UOp, tid:UOp) -> tuple[UOp, UOp]:
+  z32 = UOp.const(0, dtypes.uint32)
+  g_lds1, gi1 = UOp.alloc((4096,), dtypes.uint32, addrspace=AddrSpace.LOCAL), UOp.range(16, 4)
+  g1_i = tid + gi1 * 256
+  grid_lds1 = g_lds1.after(g_lds1[g1_i].store(
+    _amd_byte_perm(z32, UOp.const(0xbc003c00, dtypes.uint32), grid[g1_i].load() & 0x03030303)).end(gi1).barrier())
+  g_lds2, gi2 = UOp.alloc((1024,), dtypes.uint32, addrspace=AddrSpace.LOCAL), UOp.range(2, 5)
+  g2_i = tid + gi2 * 256
+  g2_sel = (grid[g2_i].load() >> 4) & 0x03030303
+  g2_hi, g2_lo = _amd_byte_perm(z32, UOp.const(0x00514e48, dtypes.uint32), g2_sel), _amd_byte_perm(z32, UOp.const(0x00604000, dtypes.uint32), g2_sel)
+  grid_lds2 = g_lds2.after(UOp.group(
+    g_lds2[g2_i * 2].store(_amd_byte_perm(g2_hi, g2_lo, UOp.const(0x05010400, dtypes.uint32))),
+    g_lds2[g2_i * 2 + 1].store(_amd_byte_perm(g2_hi, g2_lo, UOp.const(0x07030602, dtypes.uint32)))).end(gi2).barrier())
+  return grid_lds1, grid_lds2
+
 def _cdna_dequant_sub32(q:int, raw:UOp, e_off:UOp, gn:UOp, grp:UOp, in_features:UOp, lg:UOp, grid:UOp) -> tuple[UOp, UOp]:
   rq, c64, c4b, z32 = _qraw(raw, q), UOp.const(0x64006400, dtypes.uint32), UOp.const(0x4b000000, dtypes.uint32), UOp.const(0, dtypes.uint32)
   slo, shi = UOp.const(0x05010500, dtypes.uint32), UOp.const(0x05030502, dtypes.uint32)
@@ -2871,7 +2893,7 @@ def _cdna_dequant_sub32(q:int, raw:UOp, e_off:UOp, gn:UOp, grp:UOp, in_features:
 @functools.cache
 def _cdna_moe_mfma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, tok_idx:UOp, tile_exp:UOp, tile_off:UOp, tile_cnt:UOp, total_tiles:UOp, *,
                           out_features:UOp, in_features:UOp, ggml_type:UOp, x_share:UOp, tm:int|UOp=1) -> UOp:
-  tn, z32 = 4, UOp.const(0, dtypes.uint32)
+  tn = 4
   bm, bn, bk, max_tiles = tm * 16, 64 * tn, 256 // tm, tile_exp.shape[0]
   n_kb, n_sub, bk4, n_blks = in_features // bk, bk // 32, bk // 4, (out_features + bn - 1) // bn
   gid, wave, lane = UOp.range(max_tiles * n_blks, 0, AxisType.GLOBAL), UOp.range(4, 1, AxisType.LOCAL), UOp.range(64, -1, AxisType.WARP)
@@ -2884,17 +2906,7 @@ def _cdna_moe_mfma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, tok_idx:UOp, tile_e
   idx_lds = UOp.alloc((bm,), dtypes.int32, addrspace=AddrSpace.LOCAL)
   tok_in_tile = tok_idx[(t_off + tid).minimum(max_t)].load()
   idx_r = idx_lds.after(idx_lds[tid.valid(tid < bm)].store((tid < t_cnt).where(tok_in_tile, UOp.const(0, dtypes.int32))).barrier())
-  g_lds1, gi1 = UOp.alloc((4096,), dtypes.uint32, addrspace=AddrSpace.LOCAL), UOp.range(16, 4)
-  g1_i = tid + gi1 * 256
-  grid_lds1 = g_lds1.after(g_lds1[g1_i].store(
-    _amd_byte_perm(z32, UOp.const(0xbc003c00, dtypes.uint32), grid[g1_i].load() & 0x03030303)).end(gi1).barrier())
-  g_lds2, gi2 = UOp.alloc((1024,), dtypes.uint32, addrspace=AddrSpace.LOCAL), UOp.range(2, 5)
-  g2_i = tid + gi2 * 256
-  g2_sel = (grid[g2_i].load() >> 4) & 0x03030303
-  g2_hi, g2_lo = _amd_byte_perm(z32, UOp.const(0x00514e48, dtypes.uint32), g2_sel), _amd_byte_perm(z32, UOp.const(0x00604000, dtypes.uint32), g2_sel)
-  grid_lds2 = g_lds2.after(UOp.group(
-    g_lds2[g2_i * 2].store(_amd_byte_perm(g2_hi, g2_lo, UOp.const(0x05010400, dtypes.uint32))),
-    g_lds2[g2_i * 2 + 1].store(_amd_byte_perm(g2_hi, g2_lo, UOp.const(0x07030602, dtypes.uint32)))).end(gi2).barrier())
+  grid_lds1, grid_lds2 = _cdna_grid_lds(grid, tid)
   a_lds, acc = UOp.alloc((bm, bk4 + 1, 4), dtypes.half, addrspace=AddrSpace.LOCAL), _reg((tm, tn, 4), 0.0, idx_r)
   kb, la, z_h = UOp.range(n_kb, 10), UOp.range((bm * bk4) // 256, 11), UOp.const(0.0, dtypes.half)
   ar, ad4 = (tid + la * 256) // bk4, (tid + la * 256) % bk4
@@ -2918,3 +2930,36 @@ def _cdna_moe_mfma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, tok_idx:UOp, tile_e
                        gn_o.minimum(out_features - 1).valid(gn_o < out_features)].store(
     af[ti_o, nj_o, r].load().cast(out.dtype)) for r in range(4))).end(nj_o, ti_o)
   return st.end(lane, wave, gid).sink(arg=KernelInfo(name="linear_quant_moe_mfma", opts_to_apply=()))
+
+# ******** CDNA MFMA 16x16x16 2D Quantized GEMM (dense + grouped) ********
+
+@functools.cache
+def _cdna_gemm_2d_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, *, m_tok:UOp, out_features:UOp, in_features:UOp,
+                         ggml_type:UOp, groups:UOp, tm:UOp, vtok:UOp) -> UOp:
+  bm, bn, bk, bk4, n_sub = tm * 16, 64, 64, 16, 2
+  m_blks, n_blks, n_kb = (vtok + bm - 1) // bm, (out_features + bn - 1) // bn, in_features // bk
+  gid, wave, lane = UOp.range(groups * m_blks * n_blks, 0, AxisType.GLOBAL), UOp.range(4, 1, AxisType.LOCAL), UOp.range(64, -1, AxisType.WARP)
+  tid, col, lg, nb, rem = wave * 64 + lane, lane % 16, lane // 16, gid % n_blks, gid // n_blks
+  mb, grp_g, gn_raw = rem % m_blks, rem // m_blks, nb * bn + wave * 16 + col
+  gn, gn_ok = gn_raw.minimum(out_features - 1), gn_raw < out_features
+  grid_lds1, grid_lds2 = _cdna_grid_lds(grid, tid)
+  a_lds, acc = UOp.alloc((bm, bk4 + 1, 4), dtypes.half, addrspace=AddrSpace.LOCAL), _reg((tm, 4), 0.0)
+  kb, la = UOp.range(n_kb, 10), UOp.range(tm, 11)
+  ar, ad4 = (tid + la * 256) // bk4, (tid + la * 256) % bk4
+  av = _amd_load(x[(mb * bm + ar).minimum(m_tok - 1) * groups + grp_g, kb * bk + ad4 * 4], 4)
+  a_r = a_lds.after(UOp.group(*(a_lds.after(kb)[ar, ad4, j].store(av[j]) for j in range(4))).end(la).barrier())
+  def _run_q(q:int) -> UOp:
+    e_off = grp_g * (out_features * in_features * (QUANT_SIZES[q] // _qraw(raw, q).dtype.itemsize) // 256)
+    g_use = grid_lds1 if q == IQ1_S else (grid_lds2 if q == IQ2_XXS else grid)
+    s2 = UOp.range(n_sub, 12)
+    b0, b1 = _pin_b2(*_cdna_dequant_sub32(q, raw, e_off, gn, kb * n_sub + s2, in_features, lg, g_use), kb, s2)
+    ti = UOp.range(tm, 13)
+    a0 = UOp.stack(*(a_r[ti * 16 + col, s2 * 8 + lg, j].load() for j in range(4)))
+    a1 = UOp.stack(*(a_r[ti * 16 + col, s2 * 8 + 4 + lg, j].load() for j in range(4)))
+    return acc[ti].store(UOp.wmma(a1, b1, UOp.wmma(a0, b0, acc.after(kb, s2, ti)[ti], *MFMA_ARG), *MFMA_ARG)).end(ti, s2)
+  af = acc.after(_qswitch(ggml_type, [(q, _run_q(q)) for q in _CDNA_MOE_QUANTS]).barrier().end(kb))
+  ti_o, r_o = UOp.range(tm, 14), UOp.range(4, 15)
+  om_raw = mb * bm + ti_o * 16 + lg * 4 + r_o
+  return out[(om_raw.minimum(m_tok - 1) * groups + grp_g).valid(om_raw < m_tok), gn.valid(gn_ok)].store(
+    af[ti_o, r_o].load().cast(out.dtype)).end(r_o, ti_o, lane, wave, gid).sink(
+    arg=KernelInfo(name="cdna_gemm_2d", opts_to_apply=()))
