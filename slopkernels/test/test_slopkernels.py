@@ -772,5 +772,56 @@ class TestSlopKernelsUIR(unittest.TestCase):
   def test_exact_cdna_gemm_fp8_q5k(self): self._check_cdna_gemm_fp8("Q5_K", 1)
   def test_exact_cdna_gemm_fp8_q8_splitk(self): self._check_cdna_gemm_fp8("Q8_0", 2)
 
+  def test_exact_cdna_dense_f16_gemm(self):
+    _, tgt = self._require_amd()
+    if tgt[0] != 9: self.skipTest("CDNA only")
+    from tinygrad.llm import ops as llm_ops
+    rng = np.random.default_rng(61)
+    w_sm, x_sm = rng.normal(0, 0.2, (24, 544)).astype(np.float16), rng.normal(0, 2000.0, (1, 16, 544)).astype(np.float32)
+    vt = UOp.variable("toks", 1, 16).bind(11)
+    out_sm = llm_ops.linear_dense(_rt(w_sm), _rt(x_sm)[:, :vt])
+    assert out_sm is not None
+    self.assertIn("cdna_dense_f16_gemm", {u.arg.name for u in out_sm.uop.toposort(enter_calls=True) if u.op is Ops.SINK and u.arg})
+    _close(out_sm.pad_to((1, 16, 24)).numpy()[0, :11], x_sm[0, :11] @ w_sm.astype(np.float32).T, 1e-2, 1e-2)
+
+  def test_exact_cdna_dense_f16_tiled(self):
+    _, tgt = self._require_amd()
+    if tgt[0] != 9: self.skipTest("CDNA only")
+    from tinygrad.llm import ops as llm_ops
+    rng = np.random.default_rng(63)
+    w_t, x_t = rng.normal(0, 0.2, (64, 128)).astype(np.float16), rng.normal(0, 2000.0, (1, 256, 128)).astype(np.float32)
+    vt2 = UOp.variable("toks2", 1, 256).bind(19)
+    out_t = llm_ops.linear_dense(_rt(w_t), _rt(x_t)[:, :vt2])
+    assert out_t is not None
+    self.assertIn("cdna_dense_f16_tiled", {u.arg.name for u in out_t.uop.toposort(enter_calls=True) if u.op is Ops.SINK and u.arg})
+    _close(out_t.pad_to((1, 256, 64)).numpy()[0, :19], x_t[0, :19] @ w_t.astype(np.float32).T, 1e-2, 1e-2)
+
+  def test_exact_linear_dense_lazy_unwrap(self):
+    self._require_amd()
+    from tinygrad.llm import ops as llm_ops
+    rng = np.random.default_rng(67)
+    def _knames(t:Tensor|None) -> list[str]:
+      assert t is not None
+      with Context(ALLOW_DEVICE_USAGE=0): linear, _ = t.linear_with_externs()
+      return [c.src[0].arg.name if c.src[0].arg else "" for c in linear.src if c.src[0].op is Ops.SINK]
+    x1, x1_t = (x1_np := rng.normal(0, 0.3, (1, 256)).astype(np.float32)), _rt(x1_np)
+    w_bf = _rt(rng.normal(0, 0.2, (64, 256)).astype(np.float32)).cast(dtypes.bfloat16).realize()
+    self.assertEqual(_knames(llm_ops.linear_dense(w_bf.cast(dtypes.half), x1_t)), ["linear_f16_gemv"])
+    out_bf = llm_ops.linear_dense(w_bf.cast(dtypes.half), x1_t)
+    assert out_bf is not None
+    _close(out_bf.numpy(), x1 @ w_bf.float().numpy().T, 1e-2, 1e-2)
+    w_f32_np = rng.normal(0, 0.2, (256, 256)).astype(np.float32)
+    w_f32 = _rt(w_f32_np)
+    self.assertEqual(_knames(llm_ops.linear_dense(w_f32.cast(dtypes.half), x1_t)), ["linear_f16_gemv"])
+    out_f32 = llm_ops.linear_dense(w_f32.cast(dtypes.half), x1_t)
+    assert out_f32 is not None
+    _close(out_f32.numpy(), x1 @ w_f32_np.T, 5e-3, 5e-3)
+    w_q40 = ggml_data_to_tensor(Tensor.empty(256 * 256 // 32 * 18, dtype=dtypes.uint8).realize(), 256 * 256, 2).reshape(256, 256).cast(dtypes.half)
+    raw_u8 = Tensor.empty(256 * 256 * 4 + 4, dtype=dtypes.uint8).realize()
+    w_mis = raw_u8[2:2 + 256 * 256 * 4].bitcast(dtypes.float32).reshape(256, 256).cast(dtypes.half)
+    for bad_w in (w_q40, (w_f32 + 1.0).cast(dtypes.half), w_mis):
+      self.assertIsNone(llm_ops.linear_dense(bad_w, x1_t))
+      self.assertIsNone(llm_ops.linear_dense(bad_w, Tensor.empty(16, 256, dtype=dtypes.float32).realize()))
+
 if __name__ == "__main__":
   unittest.main()

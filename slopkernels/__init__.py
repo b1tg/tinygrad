@@ -395,6 +395,13 @@ def _b_cdna_comp_attn() -> UOp:
   cp = k_part.call(partial, stats, p_q, p_kw, p_kp, p_idx, p_sink, p_frq, pos)
   return UOp.sink(k_comb.call(p_out, partial.after(cp), stats.after(cp), p_frq, pos))
 
+def _b_cdna_dense_gemm() -> UOp:
+  M, N, K = _t("M", 16, 65536), _t("N", 1, 1 << 20), _t("K", 16, 1 << 20)
+  args, vtok = (_p(0, (M, N), "f32"), _p(1, (N, K), "f16"), _p(2, (M, K), "f32")), _v(3, "valid_tokens")
+  cond_t = (M >= 256) & (M % 64).eq(0) & (N >= 64) & (K >= 64) & (K % 64).eq(0)
+  return UOp(Ops.WHERE, src=(cond_t, _amd._cdna_dense_f16_tiled_kernel(*args, M=M, N=N, K=K, vtok=vtok, tm=2, tn=(N >= 1024).where(4, 2)),
+                             _amd._cdna_dense_f16_gemm_kernel(*args, M=M, N=N, K=K)))
+
 def _b_cdna_gemm_fp8() -> UOp:
   qt, m_tok, outf, inf = _t("qtype", 8, 14), _t("m_tok", 64, 65536), _t("out_features", 64), _t("in_features", 256)
   rb, grp, wm, tm, tn, sk = (_t("raw_bytes", 1, 1 << 40), _t("groups", 1, 64), _t("wm", 2, 4), _t("tm", 2, 4), _t("tn", 2, 5), _t("sk", 1, 8))
@@ -424,6 +431,7 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "amd_loop_ctrl": _b_loop_ctrl,
   "amd_indexer_topk": _b_indexer_topk,
   "cdna_compressed_attn": _b_cdna_comp_attn,
+  "cdna_dense_f16_gemm": _b_cdna_dense_gemm,
   "cdna_gemm_fp8": _b_cdna_gemm_fp8,
 }
 

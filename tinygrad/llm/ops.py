@@ -62,6 +62,11 @@ def _unview_float(t:Tensor) -> Tensor:
   while uop.op is Ops.CAST and uop.dtype == dtypes.float32 and uop.src[0].dtype in (dtypes.half, dtypes.bfloat16): uop = uop.src[0]
   return Tensor(uop).reshape(t.shape)
 
+def _is_buf_cast(u:UOp, *src_dts) -> bool:
+  if not (u.op is Ops.CAST and u.dtype == dtypes.half and u.src[0].dtype in src_dts): return False
+  cv = u.src[0].contiguous_view()
+  return cv is not None and cv[0].op is Ops.BUFFER and (cv[1] * cv[0].dtype.itemsize) % u.src[0].dtype.itemsize == 0
+
 def linear_quant(packed:Tensor, x:Tensor, ggml_type:int, *, in_features:int, out_features:int, groups:int=1,
                  shard_axis:int|None=None, bias:Tensor|None=None) -> Tensor|None:
   if ggml_type not in QUANT_SIZES or (target := amd_target(packed.device)) is None: return None
@@ -131,21 +136,33 @@ def linear_quant(packed:Tensor, x:Tensor, ggml_type:int, *, in_features:int, out
   return out if bias is None else out + (bias.reshape(groups, -1) if groups > 1 else bias)
 
 def linear_dense(weight:Tensor, x:Tensor, *, bias:Tensor|None=None) -> Tensor|None:
-  if (target := amd_target(weight.device)) is None or not isinstance(x.numel(), int): return None
+  if (target := amd_target(weight.device)) is None: return None
   out_features, in_features = int(weight.shape[0]), int(weight.shape[1])
   if in_features % 32 != 0: return None
-  if (w := _unview_float(weight)).uop.op is Ops.CAST or w.uop.contiguous_view() is None: return None
-  w, xi = w.contiguous(), _unview_float(x).contiguous()
-  ok, tokens = (dtypes.float16, dtypes.bfloat16, dtypes.float32), int(prod(x.shape[:-1]))
-  if w.uop.axis is not None or xi.uop.axis is not None or w.dtype not in ok or xi.dtype not in ok or tokens >= 16: return None
+  tokens = int(prod(int(d) for d in x.max_shape[:-1]))
+  if tokens >= 16:
+    if target[0] != 9 or tokens % 16 != 0 or tokens > 65536: return None
+  elif not isinstance(x.numel(), int): return None
+  ok, w = (dtypes.float16, dtypes.bfloat16, dtypes.float32), _unview_float(weight)
+  cast_src = (_is_buf_cast(w.uop, dtypes.bfloat16)
+              or (_is_buf_cast(w.uop, dtypes.float32) and (tokens >= 16 or out_features * in_features >= 65536)))
+  if not cast_src and (w.uop.op is Ops.CAST or w.uop.contiguous_view() is None): return None
+  if w.uop.axis is not None or x.uop.axis is not None or w.dtype not in ok or x.dtype not in ok: return None
+  if tokens >= 16 and w.dtype != dtypes.float16: return None
   if bias is not None and (bias.uop.axis is not None or bias.dtype not in ok): return None
-  out_dt = least_upper_dtype(w.dtype, x.dtype)
-  vc = 4 if in_features % 128 == 0 else 1
-  out = _run_kernel(f"amd_gemv_{w.dtype.name}_f32", (tokens, out_features),
-                    w.device, w, xi.float().contiguous().reshape(tokens, in_features),
-                    tokens=tokens, out_features=out_features, in_blks=in_features // (32 * vc), val_chunk=vc, arch=target[0])
+  xp, out_dt = x.pad_to(x.max_shape), least_upper_dtype(w.dtype, x.dtype)
+  xi = _unview_float(xp).float().contiguous().reshape(tokens, in_features)
+  if tokens >= 16:
+    vt = x.shape[1] if (x.ndim == 3 and int(x.max_shape[0]) == 1 and isinstance(x.shape[1], UOp)) else tokens
+    out = _run_kernel("cdna_dense_f16_gemm", (tokens, out_features), w.device, w.contiguous(), xi, vt, M=tokens, N=out_features, K=in_features)
+  else:
+    w_in = Tensor(w.uop.src[0]).reshape(w.shape).contiguous() if cast_src else w.contiguous()
+    vc = 4 if in_features % 128 == 0 else 1
+    out = _run_kernel(f"amd_gemv_{w_in.dtype.name}_f32", (tokens, out_features), w_in.device, w_in, xi,
+                      tokens=tokens, out_features=out_features, in_blks=in_features // (32 * vc), val_chunk=vc, arch=target[0])
   if out is None: return None
-  return (out if bias is None else out + _unview_float(bias).float()).cast(out_dt).reshape(*x.shape[:-1], out_features)
+  out = (out if bias is None else out + _unview_float(bias).float()).cast(out_dt).reshape(*xp.shape[:-1], out_features)
+  return out if isinstance(x.numel(), int) else out.shrink(tuple((0, s) for s in (*x.shape[:-1], out_features)))
 
 def expert_moe(packed:Tensor, weight:Tensor, sel:Tensor, x:Tensor, ggml_type:int) -> Tensor|None:
   if ggml_type not in QUANT_SIZES or (target := amd_target(weight.device)) is None: return None
