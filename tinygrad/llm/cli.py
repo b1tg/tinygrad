@@ -85,7 +85,7 @@ def main():
   parser.add_argument("--jit", type=pathlib.Path, metavar="FILE", help="Load a model saved with --export, --model gives the tokenizer")
   parser.add_argument("--shard", type=int, default=1, help="Tensor parallel device count")
   parser.add_argument("--draft", help="Draft model GGUF for speculative decoding")
-  parser.add_argument("--draft_tokens", type=int, default=3, help="Tokens drafted per speculative step")
+  parser.add_argument("--draft_tokens", type=int, default=None, help="Tokens drafted per speculative step")
   args = parser.parse_args()
   if args.benchmark: args.max_context = max(args.max_context, round_up(sum(args.benchmark)+1, 1024))
 

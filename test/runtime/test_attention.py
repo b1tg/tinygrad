@@ -5,7 +5,7 @@ from tinygrad.llm.model import (
   GatedDeltaNetBlock, SSMConfig, TransformerBlock, TransformerConfig, MLATransformerBlock, Indexer, IndexerConfig, CompressedAttentionBlock,
   HyperConnection, HCConfig, AttentionResidual, GatedResidual, PLELayer, PLEConfig, Compressor, _verify_draft, _causal_mask, _update_cache,
   _ring_k_pos, apply_rope as apply_rope_new, precompute_freqs_cis, pairwise_topk, short_conv, RelAttnConfig, RelAttentionBlock, DFlashBlock,
-  sink_attention,
+  DFlash, DFlashConfig, _dconv, sink_attention,
 )
 from tinygrad.llm.gguf import GGUFPackedTable
 
@@ -636,6 +636,51 @@ class TestDSpark(unittest.TestCase):
     np.testing.assert_array_equal(jit_spec(logits, q_dummy, toks_g, t0).numpy(), exp_g)
     np.testing.assert_array_equal(jit_spec(p_eq, q_eq, toks_s, t1).numpy(), [[2, 2, 2, 2, 0]] * 3)
     np.testing.assert_array_equal(jit_spec(logits, q_dummy, toks_g, t0).numpy(), exp_g)
+
+  def test_dflash2(self):
+    # _dconv: causal 2-tap grouped dynamic depthwise conv (t=0 uses zero for prev tap)
+    x_np = np.array([[[1., 2., 3., 4.], [5., 6., 7., 8.]]], dtype=np.float32)
+    d_np = np.array([[[[0.5, -0.5], [1., 0.]], [[0., 1.], [-1., 0.5]]]], dtype=np.float32)
+    b_np = np.array([[1., 2., 3., 4.], [0.5, 1.5, 2.5, 3.5]], dtype=np.float32)
+    w_ref, xp_ref = b_np[None, None] + np.repeat(d_np, 2, axis=-1), np.pad(x_np, ((0, 0), (1, 0), (0, 0)))
+    np.testing.assert_allclose(_dconv(Tensor(x_np), Tensor(d_np), Tensor(b_np)).numpy(),
+                               xp_ref[:, 1:] * w_ref[:, :, 0] + xp_ref[:, :-1] * w_ref[:, :, 1], rtol=1e-5, atol=1e-5)
+    # DFlash2: fc+enc.output_norm ctx cache, dynamic conv block, raw-logit bilinear selector + tempered_logits + padded vocab mask
+    base = dict(num_blocks=1, dim=2, hidden_dim=1, n_heads=1, n_kv_heads=1, norm_eps=1e-5, vocab_size=3, padded_vocab_size=4,
+                head_dim=2, rope_theta=10000.0, rope_dim=2, v_head_dim=2, max_context=4, qk_norm=2, logit_scale=0.5, logit_softcap=4.0)
+    dcfg = DFlashConfig(TransformerConfig(**base), target_layers=(0, 1), block_size=4, n_draft=2, mask_token_id=2,
+                        conv_kernel=2, conv_group=1, selector_rank=1, selector_top_k=2)
+    df = DFlash(TransformerConfig(**base, dflash=dcfg))
+    blk = df.blk[0]
+    blk.attn_q.weight = blk.attn_k.weight = Tensor.zeros(2, 2)
+    blk.attn_v.weight = blk.attn_output.weight = Tensor.eye(2)
+    blk.attn_conv_proj.weight = blk.ffn_conv_proj.weight = Tensor.ones(4, 2)
+    blk.attn_conv_base = blk.ffn_conv_base = Tensor([[[1., 1.], [0.5, 0.5]], [[1., 1.], [0., 0.]]])
+    blk.ffn_gate.weight = blk.ffn_up.weight = Tensor.ones(1, 2)
+    blk.ffn_down.weight = Tensor.ones(2, 1)
+    df.fc.weight = Tensor([[1., 0., 0., 1.], [0., 1., 1., 0.]])
+    df.selector_hidden.weight = Tensor([[1., 1.]])
+    df.selector_predecessor.weight = Tensor([[0.], [2.], [3.], [0.]])
+    df.selector_successor.weight = Tensor([[2.], [-2.], [0.], [0.]])
+    emb, out = nn.Embedding(4, 2), nn.Linear(2, 4, bias=False)
+    emb.weight = Tensor([[1., 1.], [1., 1.], [1., 1.], [0., 0.]])
+    out.weight = Tensor([[0.5, 0.5], [1.0, 1.0], [0.0, 0.0], [50.0, 50.0]])  # slot 3 is padded and must be masked
+    Tensor.realize(*df.cache_ctx([Tensor([[[1., 1.]]]), Tensor([[[1., 1.]]])], (0,)))
+    a, p, t0, t1 = UOp.const(1, dtypes.int32), UOp.const(1, dtypes.int32), Tensor([0.0]).realize(), Tensor([1.0]).realize()
+    # unary argmax is [1, 1], but selector flips pos 0 to 0 via P[1]=2, S=[2, -2], then P[0]=0 leaves pos 1 at 1
+    np.testing.assert_array_equal(df(a, p, t0, emb, out)[0].numpy()[0], [1, 0, 1])
+    toks_s, probs_s = df(a, p, t1, emb, out)
+    Tensor.realize(toks_s, probs_s)
+    ps, ts = probs_s.numpy()[0], toks_s.numpy()[0]
+    self.assertTrue(np.all(ts < 3))
+    np.testing.assert_allclose(ps.sum(-1), 1.0, rtol=1e-5, atol=1e-5)
+    np.testing.assert_array_equal(ps[:, 2:], 0.0)
+    # exact conditional softmax for sampled trajectory (h_norm is [1, 1] at both mask positions so unary=[1, 2], h_sel=2)
+    P, S = [0., 2., 3.], [2., -2.]
+    for i, prev in enumerate(ts[:2]):
+      sc = np.tanh((np.array([1.0, 2.0]) + P[prev] * 2.0 * np.array(S)) * 0.5 / 4.0) * 4.0
+      p_exp = np.exp(sc - sc.max())
+      np.testing.assert_allclose(ps[i, :2], p_exp / p_exp.sum(), rtol=1e-4, atol=1e-4)
 
 if __name__ == '__main__':
   unittest.main()

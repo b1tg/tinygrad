@@ -198,7 +198,7 @@ def flash_attn(q:Tensor, assigned_kv:Tensor, start_pos:tuple[int|UOp, ...], *, s
   sh_b, sh_h, sh_m, D = q_shard
   _, _, sh_hkv, N_phys, _ = (int(d) for d in kv.uop.max_shard_shape)
   q_axis, valid_kv_offset, attn = q_in.uop.axis, T_real if isinstance(T_real, int) else 0, None
-  if (((resolve(T_real == 1, False) and sh_m == 1) if causal else (isinstance(T_real, int) and sh_m <= 256))
+  if (((isinstance(T_real, int) and sh_m <= (31 if causal else 256)) or (resolve(T_real == 1, False) and sh_m == 1))
       and D % 64 == 0 and 1 <= D <= 512 and 1 <= (group := sh_h // sh_hkv) <= 16 and N_phys % 64 == 0):
     sw_eff = sw + sh_m - 1 if sw and not causal else sw
     c = min(max(1, max(8, 64 // (sh_b * sh_hkv)) // sh_m), 64, ceildiv(sw_eff, 256) if sw_eff else ceildiv(N_phys, 64))

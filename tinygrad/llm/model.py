@@ -207,7 +207,7 @@ def tempered_logits(logits:Tensor, temperature:Tensor, config:TransformerConfig)
   logits = logits * config.logit_scale
   if (cap:=config.logit_softcap): logits = (logits / cap).tanh() * cap
   # mask instead of slicing so argmax keeps a splittable width
-  if (pad:=logits.shape[-1] - config.vocab_size): logits = logits[..., :config.vocab_size].pad((0, pad), value=-math.inf)
+  if (pad:=logits.shape[-1] - config.vocab_size) > 0: logits = logits[..., :config.vocab_size].pad((0, pad), value=-math.inf)
   return logits / temperature.maximum(1e-12)
 
 # Gumbel-max trick: argmax(logits/temp - log(-log(uniform))) is equivalent to sampling from softmax(logits/temp)
@@ -325,8 +325,13 @@ class DFlashConfig:
   config: TransformerConfig
   target_layers: tuple[int, ...]
   block_size: int
-  markov_rank: int
+  markov_rank: int = 0
   n_draft: int = 3
+  mask_token_id: int|None = None
+  conv_kernel: int = 0
+  conv_group: int = 0
+  selector_rank: int = 0
+  selector_top_k: int = 0
 
 @dataclass(frozen=True)
 class TransformerConfig:
@@ -681,21 +686,46 @@ class TransformerBlock(FFNBlock):
                                               device=x.device, yarn=self.config.yarn)
     if self.indexer: self.indexer._init_state(x)
 
+def _dconv(x:Tensor, delta:Tensor, base:Tensor) -> Tensor:
+  (B, T, D), K, G = x.shape, base.shape[0], delta.shape[-1]
+  w = (base.float().reshape(1, 1, K, G, D // G) + delta.float().unsqueeze(-1)).reshape(B, T, K, D)
+  xp = x.pad((None, (K - 1, 0), None))
+  return functools.reduce(lambda a, b: a + b, (xp[:, K - 1 - k : K - 1 - k + T] * w[:, :, k] for k in range(K)))
+
 class DFlashBlock(TransformerBlock):
-  def __init__(self, config:TransformerConfig, n_targets:int):
+  def __init__(self, config:TransformerConfig, n_targets:int=0, conv_kernel:int=0, conv_group:int=0):
     super().__init__(replace(config, causal=False))
-    self.ctx_norm, self.attn_k_ctx_norm = nn.RMSNorm(config.dim, config.norm_eps), nn.RMSNorm(config.head_dim, config.norm_eps)
-    self.attn_k_ctx, self.attn_v_ctx = (Linear(config.dim, config.n_kv_heads*config.head_dim, bias=False) for _ in range(2))
-    self.ctx_mix = {"weight": Tensor.zeros(n_targets)}
+    if n_targets:
+      self.ctx_norm, self.attn_k_ctx_norm = nn.RMSNorm(config.dim, config.norm_eps), nn.RMSNorm(config.head_dim, config.norm_eps)
+      self.attn_k_ctx, self.attn_v_ctx = (Linear(config.dim, config.n_kv_heads*config.head_dim, bias=False) for _ in range(2))
+      self.ctx_mix = {"weight": Tensor.zeros(n_targets)}
+    if conv_kernel:
+      self.attn_conv_base, self.ffn_conv_base = (Tensor.zeros(2, conv_kernel, config.dim) for _ in range(2))
+      self.attn_conv_proj, self.ffn_conv_proj = (Linear(config.dim, 2*conv_kernel*(config.dim // conv_group), bias=False) for _ in range(2))
 
   def _init_state(self, x:Tensor, use_ring:bool=True): super()._init_state(x, use_ring)
 
+  def _conv_wrap(self, x:Tensor, proj:Linear, base:Tensor, fn:Callable[..., Tensor], *args) -> Tensor:
+    d = proj(x).reshape(*x.shape[:-1], 2, base.shape[1], -1)
+    return _dconv(fn(_dconv(x, d[..., 0, :, :], base[0]), *args), d[..., 1, :, :], base[1])
+
+  def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None) -> Tensor:
+    if not hasattr(self, 'attn_conv_proj'): return super()._attention(x, start_pos, idx_mask)
+    return self._conv_wrap(x, self.attn_conv_proj, self.attn_conv_base, super()._attention, start_pos, idx_mask)
+
+  def _feed_forward(self, x:Tensor, tokens:Tensor|None=None) -> Tensor:
+    if not hasattr(self, 'ffn_conv_proj'): return super()._feed_forward(x, tokens)
+    return self._conv_wrap(x, self.ffn_conv_proj, self.ffn_conv_base, super()._feed_forward, tokens)
+
   def cache_ctx(self, feats:Tensor, start_pos:StartPos) -> Tensor:
     assert len(start_pos) == 1, "independent positions are not supported for dflash"
-    self._init_state(ctx:=self.ctx_norm((feats * self.ctx_mix["weight"]).sum(-1)))
+    has_ctx = hasattr(self, 'ctx_mix')
+    self._init_state(ctx := self.ctx_norm((feats * self.ctx_mix["weight"]).sum(-1)) if has_ctx else feats)
     (B, T, _), c = ctx.shape, self.config
-    k, v = (w(ctx).reshape(B, T, c.n_kv_heads, c.head_dim).transpose(1, 2) for w in (self.attn_k_ctx, self.attn_v_ctx))
-    k = apply_rope(self.attn_k_ctx_norm(k), self.freqs_cis[start_pos[0]:start_pos[0]+T])
+    wk, wv = (self.attn_k_ctx, self.attn_v_ctx) if has_ctx else (self.attn_k, self.attn_v)
+    k, v = (w(ctx).reshape(B, T, c.n_kv_heads, c.head_dim).transpose(1, 2) for w in (wk, wv))
+    if (kn := self.attn_k_ctx_norm if has_ctx else getattr(self, 'attn_k_norm', None)) is not None: k = kn(k)
+    k = apply_rope(k, self.freqs_cis[start_pos[0]:start_pos[0]+T])
     return _update_cache(self.cache_kv.transpose(0, 1), Tensor.stack(k, v).transpose(0, 1), start_pos, 3, self.ring)
 
 class DFlash:
@@ -703,37 +733,77 @@ class DFlash:
     dflash = unwrap(config.dflash)
     assert 0 < dflash.n_draft < dflash.block_size
     self.config, self.dflash, cfg = config, dflash, dflash.config
-    D, V, R, swa, n_tgt = cfg.dim, config.vocab_size, dflash.markov_rank, cfg.sliding_window_layers, len(dflash.target_layers)
-    self.blk = [DFlashBlock(replace(cfg, sliding_window=cfg.sliding_window if not swa or swa[i] else 0), n_tgt) for i in range(cfg.num_blocks)]
-    self.token_embd_norm, self.output_norm = nn.RMSNorm(D, cfg.norm_eps), nn.RMSNorm(D, cfg.norm_eps)
-    self.markov_ctx_norm, self.markov_ctx_mix = nn.RMSNorm(D, cfg.norm_eps), {"weight": Tensor.zeros(n_tgt)}
-    self.mask_embd, self.markov_w1, self.markov_w2 = {"weight": Tensor.zeros(dflash.block_size-1, D)}, nn.Embedding(V, R), Linear(R, V)
-    self.joint_proj = Linear(2*R + 2*D, 3*R)
+    D, V, swa, n_tgt = cfg.dim, config.vocab_size, cfg.sliding_window_layers, len(dflash.target_layers)
+    self.blk = [DFlashBlock(replace(cfg, sliding_window=cfg.sliding_window if not swa or swa[i] else 0),
+                            n_tgt if dflash.markov_rank else 0, dflash.conv_kernel, dflash.conv_group) for i in range(cfg.num_blocks)]
+    self.output_norm = nn.RMSNorm(D, cfg.norm_eps)
+    if (R := dflash.markov_rank):
+      self.token_embd_norm = nn.RMSNorm(D, cfg.norm_eps)
+      self.markov_ctx_norm, self.markov_ctx_mix = nn.RMSNorm(D, cfg.norm_eps), {"weight": Tensor.zeros(n_tgt)}
+      self.mask_embd, self.markov_w1, self.markov_w2 = {"weight": Tensor.zeros(dflash.block_size-1, D)}, nn.Embedding(V, R), Linear(R, V)
+      self.joint_proj = Linear(2*R + 2*D, 3*R)
+    else:
+      R, Vs = dflash.selector_rank, config.padded_vocab_size or V
+      self.fc, self.enc = Linear(n_tgt * D, D, bias=False), {"output_norm": nn.RMSNorm(D, cfg.norm_eps)}
+      self.selector_hidden = Linear(D, R, bias=False)
+      self.selector_predecessor, self.selector_successor = nn.Embedding(Vs, R), nn.Embedding(Vs, R)
 
   def cache_ctx(self, hiddens:list[Tensor], start_pos:StartPos) -> list[Tensor]:
-    feats = Tensor.stack(*(s[:, :, -1] if s.ndim == 4 else s for s in (hiddens[i] for i in self.dflash.target_layers)), dim=-1)
-    if not hasattr(self, "markov_ctx"):
-      m_len = min(round_up(max(32, feats.max_shape[1], self.dflash.block_size) + 1, 64), self.config.max_context)
-      self.markov_ring = m_len if m_len < self.config.max_context else 0
-      self.markov_ctx = Tensor.zeros(feats.shape[0], m_len, self.config.dim, dtype=dtypes.half, device=feats.device)
-    markov = self.markov_ctx_norm((feats * self.markov_ctx_mix["weight"]).sum(-1))
-    return [b.cache_ctx(feats, start_pos) for b in self.blk] + [_update_cache(self.markov_ctx, markov, start_pos, 1, self.markov_ring)]
+    hs = [s[:, :, -1] if s.ndim == 4 else s for s in (hiddens[i] for i in self.dflash.target_layers)]
+    if self.dflash.markov_rank:
+      feats = Tensor.stack(*hs, dim=-1)
+      if not hasattr(self, "markov_ctx"):
+        m_len = min(round_up(max(32, feats.max_shape[1], self.dflash.block_size) + 1, 64), self.config.max_context)
+        self.markov_ring = m_len if m_len < self.config.max_context else 0
+        self.markov_ctx = Tensor.zeros(feats.shape[0], m_len, self.config.dim, dtype=dtypes.half, device=feats.device)
+      markov = self.markov_ctx_norm((feats * self.markov_ctx_mix["weight"]).sum(-1))
+      return [b.cache_ctx(feats, start_pos) for b in self.blk] + [_update_cache(self.markov_ctx, markov, start_pos, 1, self.markov_ring)]
+    ctx = self.enc["output_norm"](self.fc(Tensor.cat(*hs, dim=-1)))
+    return [b.cache_ctx(ctx, start_pos) for b in self.blk]
 
   def __call__(self, anchor_id:UOp, anchor_pos:UOp, temperature:Tensor, token_embd:nn.Embedding, output:Linear) -> tuple[Tensor, Tensor]:
     anchor = Tensor(anchor_id, dtype=dtypes.int32, device=token_embd.weight.device).reshape(1)
-    x = self.token_embd_norm(token_embd(anchor).float()).cat(self.mask_embd["weight"][:self.dflash.n_draft].float(), dim=0).unsqueeze(0)
+    if self.dflash.markov_rank:
+      x = self.token_embd_norm(token_embd(anchor).float()).cat(self.mask_embd["weight"][:self.dflash.n_draft].float(), dim=0).unsqueeze(0)
+    else:
+      mask_emb = token_embd(Tensor([unwrap(self.dflash.mask_token_id)], dtype=dtypes.int32, device=anchor.device)).float()
+      x = token_embd(anchor).float().cat(mask_emb.expand(self.dflash.n_draft, -1), dim=0).unsqueeze(0)
     for b in self.blk: x = b(x, (anchor_pos,))[0]
-    logits = output(h:=self.output_norm(x[:, 1:]))
-    mp = (anchor_pos - 1) % int(self.markov_ctx.shape[1])
-    ctx = self.markov_ctx[:, mp:mp+1].float().squeeze(1)
-    state, drafts, probs = Tensor.zeros(1, self.dflash.markov_rank, device=ctx.device), [anchor], []
-    for i in range(self.dflash.n_draft):
-      gate, cand, markov = self.joint_proj(state.cat(self.markov_w1(drafts[-1]).float(), h[:, i], ctx, dim=-1)).chunk(3, dim=-1)
-      state = (c:=cand.tanh()) + gate.sigmoid() * (state - c)
-      bias = self.markov_w2(markov.tanh()).pad((None, (0, logits.shape[-1] - self.config.vocab_size)))
-      probs.append((col:=tempered_logits(logits[:, i] + bias, temperature, self.config).contiguous()).softmax(-1))
-      drafts.append(_argmax(_gumbel(col)))
-    return Tensor.stack(*drafts, dim=1).cast(dtypes.int32), Tensor.stack(*probs, dim=1)
+    if self.dflash.markov_rank:
+      logits = output(h:=self.output_norm(x[:, 1:]))
+      mp = (anchor_pos - 1) % int(self.markov_ctx.shape[1])
+      ctx = self.markov_ctx[:, mp:mp+1].float().squeeze(1)
+      state, drafts, probs = Tensor.zeros(1, self.dflash.markov_rank, device=ctx.device), [anchor], []
+      for i in range(self.dflash.n_draft):
+        gate, cand, markov = self.joint_proj(state.cat(self.markov_w1(drafts[-1]).float(), h[:, i], ctx, dim=-1)).chunk(3, dim=-1)
+        state = (c:=cand.tanh()) + gate.sigmoid() * (state - c)
+        bias = self.markov_w2(markov.tanh()).pad((None, (0, logits.shape[-1] - self.config.vocab_size)))
+        probs.append((col:=tempered_logits(logits[:, i] + bias, temperature, self.config).contiguous()).softmax(-1))
+        drafts.append(_argmax(_gumbel(col)))
+      return Tensor.stack(*drafts, dim=1).cast(dtypes.int32), Tensor.stack(*probs, dim=1)
+    h = self.output_norm(x)
+    logits = output(h)[:, 1:]
+    if (pad := logits.shape[-1] - self.config.vocab_size) > 0: logits = logits[..., :self.config.vocab_size].pad((0, pad), value=-math.inf)
+    K, h_sel, greedy = self.dflash.selector_top_k, self.selector_hidden(h)[:, 1:], temperature.eq(0)
+    cand_ids = idx if (idx := ops.topk_indices(logits, K)) is not None else logits.topk(K)[1]
+    cand_u, succ = logits.gather(-1, cand_ids), self.selector_successor(cand_ids).float()
+    s0 = tempered_logits(cand_u[:, 0] + ((self.selector_predecessor(anchor).float() * h_sel[:, 0]).unsqueeze(1) * succ[:, 0]).sum(-1),
+                         temperature, self.config)
+    sel = greedy.where(s0, _gumbel(s0)).argmax(-1)
+    cols, sels = s0.unsqueeze(1), [sel]
+    if self.dflash.n_draft > 1:
+      pred = self.selector_predecessor(cand_ids[:, :-1]).float()
+      sm = tempered_logits(cand_u[:, 1:].unsqueeze(-2) + (pred * h_sel[:, 1:].unsqueeze(2)) @ succ[:, 1:].transpose(-2, -1),
+                           temperature, self.config)
+      argm = greedy.where(sm, _gumbel(sm)).argmax(-1)
+      for i in range(self.dflash.n_draft - 1):
+        sel = argm[:, i].gather(-1, sel.unsqueeze(-1)).squeeze(-1)
+        sels.append(sel)
+      sel_idx = Tensor.stack(*sels, dim=1)
+      cols = cols.cat(sm.gather(2, sel_idx[:, :-1, None, None].expand(1, self.dflash.n_draft - 1, 1, K)).squeeze(2), dim=1)
+    else: sel_idx = sel.unsqueeze(1)
+    draft_toks = anchor.unsqueeze(0).cat(cand_ids.gather(-1, sel_idx.unsqueeze(-1)).squeeze(-1), dim=1).cast(dtypes.int32)
+    return draft_toks, logits.const_like(0).float().scatter(-1, cand_ids, cols.softmax(-1))
 
 class RelAttentionBlock(TransformerBlock):
   def __init__(self, config:TransformerConfig):
@@ -1258,7 +1328,7 @@ class Transformer:
 
   @staticmethod
   def from_gguf(gguf:Tensor|str|pathlib.Path, max_context:int|None=None, realize=bool(getenv("REALIZE", 0)),
-                shard:int=1, draft:Tensor|str|pathlib.Path|None=None, n_draft:int=3) -> tuple[Transformer|LLMRunner, dict]:
+                shard:int=1, draft:Tensor|str|pathlib.Path|None=None, n_draft:int|None=None) -> tuple[Transformer|LLMRunner, dict]:
     load_model: Callable|None = None
     if SLOP == 2:
       assert draft is None, "SLOP=2 is not supported with draft"
@@ -1271,6 +1341,7 @@ class Transformer:
       dkv, dentries = gguf_parse(draft.to(None).realize() if isinstance(draft, Tensor) else draft)
       assert dkv['general.architecture'] == 'dflash'
       kv.update({k: v for k, v in dkv.items() if k.startswith('dflash.')})
+      if 'tokenizer.ggml.mask_token_id' in dkv: kv['dflash.mask_token_id'] = dkv['tokenizer.ggml.mask_token_id']
       entries.update({f"dflash.{k}": v for k, v in dentries.items()})
     arch = kv['general.architecture']
     if load_model is not None: check_supported(arch, Device.DEFAULT)
@@ -1463,8 +1534,12 @@ class Transformer:
         qk_norm=int(state_dict[draft_q_norm].shape[0]) if draft_q_norm in state_dict else 0,
         sliding_window=kv.get('dflash.attention.sliding_window', 0),
         sliding_window_layers=tuple(kv.get('dflash.attention.sliding_window_pattern', ())))
-      config = replace(config, dflash=DFlashConfig(draft_cfg, tuple(kv['dflash.target_layers']), kv['dflash.block_size'],
-                                                   int(state_dict['dflash.markov_w1.weight'].shape[1]), n_draft))
+      markov_rank = int(state_dict['dflash.markov_w1.weight'].shape[1]) if 'dflash.markov_w1.weight' in state_dict else 0
+      if n_draft is None: n_draft = 3 if markov_rank else kv['dflash.block_size'] - 1
+      config = replace(config, dflash=DFlashConfig(draft_cfg, tuple(kv['dflash.target_layers']), kv['dflash.block_size'], markov_rank, n_draft,
+        mask_token_id=kv.get('dflash.mask_token_id'), conv_kernel=kv.get('dflash.conv_kernel_size', 0),
+        conv_group=kv.get('dflash.conv_group_size', 0), selector_rank=kv.get('dflash.selector_rank', 0),
+        selector_top_k=kv.get('dflash.selector_top_k', 0)))
     model = Transformer(config)
     for p in (nn.state.get_parameters(model) if shard > 1 else []): p.to_(devices)
     scales = {k.removesuffix('.scale'): state_dict.pop(k) for k in list(state_dict) if k.endswith('.scale')}
