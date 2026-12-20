@@ -1,4 +1,5 @@
 import unittest, math
+from dataclasses import replace
 import numpy as np
 from tinygrad import Tensor, dtypes, nn, UOp, TinyJit
 from tinygrad.llm.model import (
@@ -680,6 +681,10 @@ class TestDSpark(unittest.TestCase):
       sc = np.tanh((np.array([1.0, 2.0]) + P[prev] * 2.0 * np.array(S)) * 0.5 / 4.0) * 4.0
       p_exp = np.exp(sc - sc.max())
       np.testing.assert_allclose(ps[i, :2], p_exp / p_exp.sum(), rtol=1e-4, atol=1e-4)
+    df.dflash = replace(df.dflash, n_draft=1)
+    t1, p1 = df(UOp.const(1, dtypes.int32), UOp.const(1, dtypes.int32), Tensor([0.0]).realize(), emb, out)
+    Tensor.realize(t1, p1)
+    self.assertEqual((t1.numpy().tolist(), p1.shape), ([[1, 0]], (1, 1, 4)))
 
 if __name__ == '__main__':
   unittest.main()
