@@ -682,5 +682,34 @@ class TestDSpark(unittest.TestCase):
       p_exp = np.exp(sc - sc.max())
       np.testing.assert_allclose(ps[i, :2], p_exp / p_exp.sum(), rtol=1e-4, atol=1e-4)
 
+  def test_dflash2_shard2(self):
+    devs = ("CPU", "CPU:1")
+    base = dict(num_blocks=1, dim=2, hidden_dim=2, n_heads=2, n_kv_heads=2, norm_eps=1e-5, vocab_size=4, padded_vocab_size=4,
+                head_dim=2, rope_theta=10000.0, rope_dim=2, v_head_dim=2, max_context=4, qk_norm=2, logit_scale=0.5, logit_softcap=4.0)
+    dcfg = DFlashConfig(TransformerConfig(**base), target_layers=(0, 1), block_size=4, n_draft=2, mask_token_id=2,
+                        conv_kernel=2, conv_group=1, selector_rank=1, selector_top_k=2)
+    df = DFlash(TransformerConfig(**base, dflash=dcfg))
+    blk = df.blk[0]
+    for p in nn.state.get_parameters(df): p.to_(devs)
+    blk.attn_q.weight = blk.attn_k.weight = Tensor.zeros(4, 2).shard(devs, axis=0)
+    blk.attn_v.weight = Tensor([[1., 0.], [0., 1.], [1., 0.], [0., 1.]]).shard(devs, axis=0)
+    blk.attn_output.weight = Tensor([[0.5, 0., 0.5, 0.], [0., 0.5, 0., 0.5]]).shard(devs, axis=1)
+    blk.attn_conv_proj.weight = blk.ffn_conv_proj.weight = Tensor.ones(4, 2, device=devs)
+    blk.attn_conv_base = blk.ffn_conv_base = Tensor([[[1., 1.], [0.5, 0.5]], [[1., 1.], [0., 0.]]], device=devs)
+    blk.ffn_gate.weight = blk.ffn_up.weight = Tensor.ones(2, 2).shard(devs, axis=0)
+    blk.ffn_down.weight = Tensor.ones(2, 2).shard(devs, axis=1)
+    df.fc.weight = Tensor([[1., 0., 0., 1.], [0., 1., 1., 0.]], device=devs)
+    df.selector_hidden.weight = Tensor([[1., 1.]], device=devs)
+    df.selector_predecessor.weight = Tensor([[0.], [2.], [3.], [0.]], device=devs)
+    df.selector_successor.weight = Tensor([[2.], [-2.], [0.], [0.]], device=devs)
+    emb, out = nn.Embedding(4, 2), nn.Linear(2, 4, bias=False)
+    emb.weight = Tensor([[1., 1.], [1., 1.], [1., 1.], [0., 0.]]).shard(devs, axis=0)
+    out.weight = Tensor([[0.5, 0.5], [1.0, 1.0], [0.0, 0.0], [-1.0, -1.0]]).shard(devs, axis=0)
+    Tensor.realize(*df.cache_ctx([Tensor([[[1., 1.]]], device=devs), Tensor([[[1., 1.]]], device=devs)], (0,)))
+    dt, dp = df(UOp.const(1, dtypes.int32), UOp.const(1, dtypes.int32), Tensor([0.0], device="CPU").realize(), emb, out)
+    Tensor.realize(dt, dp)
+    self.assertEqual((dt.device, dp.device), ("CPU", "CPU"))
+    np.testing.assert_array_equal(dt.numpy()[0], [1, 0, 1])
+
 if __name__ == '__main__':
   unittest.main()

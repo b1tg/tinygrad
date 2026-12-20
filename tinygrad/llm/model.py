@@ -762,37 +762,39 @@ class DFlash:
     return [b.cache_ctx(ctx, start_pos) for b in self.blk]
 
   def __call__(self, anchor_id:UOp, anchor_pos:UOp, temperature:Tensor, token_embd:nn.Embedding, output:Linear) -> tuple[Tensor, Tensor]:
-    anchor = Tensor(anchor_id, dtype=dtypes.int32, device=token_embd.weight.device).reshape(1)
+    wdev, dev = token_embd.weight.device, temperature.device
+    anchor = Tensor(anchor_id, dtype=dtypes.int32, device=wdev).reshape(1)
     if self.dflash.markov_rank:
       x = self.token_embd_norm(token_embd(anchor).float()).cat(self.mask_embd["weight"][:self.dflash.n_draft].float(), dim=0).unsqueeze(0)
     else:
-      mask_emb = token_embd(Tensor([unwrap(self.dflash.mask_token_id)], dtype=dtypes.int32, device=anchor.device)).float()
+      mask_emb = token_embd(Tensor([unwrap(self.dflash.mask_token_id)], dtype=dtypes.int32, device=wdev)).float()
       x = token_embd(anchor).float().cat(mask_emb.expand(self.dflash.n_draft, -1), dim=0).unsqueeze(0)
     for b in self.blk: x = b(x, (anchor_pos,))[0]
     if self.dflash.markov_rank:
-      logits = output(h:=self.output_norm(x[:, 1:]))
+      logits = output(h:=self.output_norm(x[:, 1:])).to(dev)
       mp = (anchor_pos - 1) % int(self.markov_ctx.shape[1])
       ctx = self.markov_ctx[:, mp:mp+1].float().squeeze(1)
       state, drafts, probs = Tensor.zeros(1, self.dflash.markov_rank, device=ctx.device), [anchor], []
       for i in range(self.dflash.n_draft):
         gate, cand, markov = self.joint_proj(state.cat(self.markov_w1(drafts[-1]).float(), h[:, i], ctx, dim=-1)).chunk(3, dim=-1)
         state = (c:=cand.tanh()) + gate.sigmoid() * (state - c)
-        bias = self.markov_w2(markov.tanh()).pad((None, (0, logits.shape[-1] - self.config.vocab_size)))
+        bias = self.markov_w2(markov.tanh()).pad((None, (0, logits.shape[-1] - self.config.vocab_size))).to(dev)
         probs.append((col:=tempered_logits(logits[:, i] + bias, temperature, self.config).contiguous()).softmax(-1))
-        drafts.append(_argmax(_gumbel(col)))
-      return Tensor.stack(*drafts, dim=1).cast(dtypes.int32), Tensor.stack(*probs, dim=1)
+        drafts.append(_argmax(_gumbel(col)).to(wdev))
+      return Tensor.stack(*drafts, dim=1).cast(dtypes.int32).to(dev), Tensor.stack(*probs, dim=1)
     h = self.output_norm(x)
-    logits = output(h)[:, 1:]
+    logits = output(h)[:, 1:].to(dev)
     if (pad := logits.shape[-1] - self.config.vocab_size) > 0: logits = logits[..., :self.config.vocab_size].pad((0, pad), value=-math.inf)
-    K, h_sel, greedy = self.dflash.selector_top_k, self.selector_hidden(h)[:, 1:], temperature.eq(0)
+    K, h_sel, greedy = self.dflash.selector_top_k, self.selector_hidden(h)[:, 1:].to(dev), temperature.eq(0)
     cand_ids = idx if (idx := ops.topk_indices(logits, K)) is not None else logits.topk(K)[1]
-    cand_u, succ = logits.gather(-1, cand_ids), self.selector_successor(cand_ids).float()
-    s0 = tempered_logits(cand_u[:, 0] + ((self.selector_predecessor(anchor).float() * h_sel[:, 0]).unsqueeze(1) * succ[:, 0]).sum(-1),
+    cand_dev = cand_ids.to(wdev)
+    cand_u, succ = logits.gather(-1, cand_ids), self.selector_successor(cand_dev).float().to(dev)
+    s0 = tempered_logits(cand_u[:, 0] + ((self.selector_predecessor(anchor).float().to(dev) * h_sel[:, 0]).unsqueeze(1) * succ[:, 0]).sum(-1),
                          temperature, self.config)
     sel = greedy.where(s0, _gumbel(s0)).argmax(-1)
     cols, sels = s0.unsqueeze(1), [sel]
     if self.dflash.n_draft > 1:
-      pred = self.selector_predecessor(cand_ids[:, :-1]).float()
+      pred = self.selector_predecessor(cand_dev[:, :-1]).float().to(dev)
       sm = tempered_logits(cand_u[:, 1:].unsqueeze(-2) + (pred * h_sel[:, 1:].unsqueeze(2)) @ succ[:, 1:].transpose(-2, -1),
                            temperature, self.config)
       argm = greedy.where(sm, _gumbel(sm)).argmax(-1)
@@ -802,7 +804,7 @@ class DFlash:
       sel_idx = Tensor.stack(*sels, dim=1)
       cols = cols.cat(sm.gather(2, sel_idx[:, :-1, None, None].expand(1, self.dflash.n_draft - 1, 1, K)).squeeze(2), dim=1)
     else: sel_idx = sel.unsqueeze(1)
-    draft_toks = anchor.unsqueeze(0).cat(cand_ids.gather(-1, sel_idx.unsqueeze(-1)).squeeze(-1), dim=1).cast(dtypes.int32)
+    draft_toks = anchor.to(dev).unsqueeze(0).cat(cand_ids.gather(-1, sel_idx.unsqueeze(-1)).squeeze(-1), dim=1).cast(dtypes.int32)
     return draft_toks, logits.const_like(0).float().scatter(-1, cand_ids, cols.softmax(-1))
 
 class RelAttentionBlock(TransformerBlock):
@@ -1337,7 +1339,6 @@ class Transformer:
     # TODO: remove the need for copy to default device
     kv, entries = gguf_parse(gguf.to(None).realize() if isinstance(gguf, Tensor) else gguf)
     if draft is not None:
-      assert shard == 1, "tensor parallel is not supported for draft"
       dkv, dentries = gguf_parse(draft.to(None).realize() if isinstance(draft, Tensor) else draft)
       assert dkv['general.architecture'] == 'dflash'
       kv.update({k: v for k, v in dkv.items() if k.startswith('dflash.')})
@@ -1366,14 +1367,17 @@ class Transformer:
         n_kv_heads = shard
       heads = n_heads if kv.get(f'{arch}.attention.kv_lora_rank') else n_kv_heads
       assert heads % shard == 0, f"tensor parallel needs the attention heads to split over {shard} devices"
+      if 'dflash.block_count' in kv:
+        assert kv['dflash.attention.head_count_kv'] % shard == 0, f"tensor parallel needs dflash KV heads to split over {shard} devices"
       # shard MLA heads and routed experts while replicating latent projections, KV cache and shared experts
-      rules = {**{w: 0 for w in ('token_embd.weight', 'output.weight', 'attn_q.weight', 'attn_k.weight', 'attn_v.weight', 'ffn_gate.weight',
-        'ffn_up.weight', 'attn_q_b.weight', 'attn_k_b.weight', 'attn_v_b.weight', 'attn_output_a.weight')}, 'ffn_down_exps.weight':2,
+      rules = {**{w: 0 for w in ('token_embd.weight', 'output.weight', 'attn_q.weight', 'attn_k.weight', 'attn_v.weight', 'attn_k_ctx.weight',
+        'attn_v_ctx.weight', 'ffn_gate.weight', 'ffn_up.weight', 'attn_q_b.weight', 'attn_k_b.weight', 'attn_v_b.weight', 'attn_output_a.weight')},
+        'ffn_down_exps.weight':2,
         **{w: 1 for w in ('attn_output.weight', 'ffn_down.weight', 'ffn_gate_exps.weight', 'ffn_up_exps.weight', 'attn_output_b.weight')}}
       if kda: rules.update({w: 0 for w in ('ssm_conv1d_q.weight', 'ssm_conv1d_k.weight', 'ssm_f.weight',
         'ssm_conv1d_v.weight', 'ssm_dt.bias', 'ssm_a', 'ssm_beta.weight', 'ssm_f_b.weight', 'ssm_g.weight', 'ssm_g_b.weight', 'attn_gate.weight')})
       elif arch == 'muse-glimmer': rules['attn_gate.weight'] = 0
-      shard_map = {name: rules[k] for name in entries if (k:=re.sub(r"^blk\.\d+\.", "", name)) in rules}
+      shard_map = {name: rules[k] for name in entries if (k:=re.sub(r"^(?:dflash\.)?blk\.\d+\.", "", name)) in rules}
     devices = tuple(Device.canonicalize(f'{Device.DEFAULT}:{i}') for i in range(shard))
     ep = any(shape[-1] % (shard*_GGML_QUANT.get(typ, (1,))[0]) for k,(_,shape,typ) in entries.items() if k.endswith('ffn_down_exps.weight'))
     ep_axis = 0 if amd_custom_kernels_supported(devices) else None
