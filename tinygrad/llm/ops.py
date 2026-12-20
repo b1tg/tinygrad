@@ -290,20 +290,32 @@ def gated_delta(q:Tensor, k:Tensor, v:Tensor, beta:Tensor, alpha:Tensor, state_d
 
 def compressed_attn(q_b:Tensor, kw:Tensor, kp:Tensor|None, mask:Tensor|None, sinks:Tensor, freqs:Tensor,
                     pos:int|UOp, *, sw:int, ratio:int, rope_dim:int) -> Tensor|None:
-  if (tgt := amd_target(q_b.device)) is None or tgt[0] != 9 or q_b.uop.axis is not None or q_b.max_shape[1] != 1: return None
-  B, _, H, D = (int(s) for s in q_b.max_shape)
-  if not (1 <= B <= 64 and 16 <= H <= 256 and H % 16 == 0 and 64 <= D <= 1024 and D % 64 == 0
+  if ((tgt := amd_target(q_b.device)) is None or tgt[0] != 9 or q_b.uop.axis not in (None, 2)
+      or any(t is not None and t.uop.axis is not None for t in (kw, kp, mask, sinks, freqs))): return None
+  B, T, H, D, T_pad = int(q_b.shape[0]), q_b.shape[1], int(q_b.shape[2]), int(q_b.shape[3]), int(q_b.max_shape[1])
+  q_axis, H_local = q_b.uop.axis, int(q_b.uop.max_shard_shape[2])
+  ndev = H // H_local
+  if not (1 <= B <= 64 and T_pad <= 4096 and 16 <= H_local <= 256 and H_local % 16 == 0 and 64 <= D <= 1024 and D % 64 == 0
           and 0 <= rope_dim <= min(D, 256) and rope_dim % 4 == 0 and 1 <= sw <= 4096 and 0 <= ratio <= 128
           and 1 <= int(kw.shape[1]) <= (1 << 20) and 1 <= int(freqs.shape[0]) <= (1 << 20)
           and int(freqs.shape[1]) == max(rope_dim, 2)): return None
   if ratio > 0 and mask is not None and mask.dtype != dtypes.int32: return None
   use_idx = ratio > 0 and mask is not None
   kp_in = kw if kp is None else (kp if kp.dtype == dtypes.half and kp.uop.has_buffer_identity(after_ok=True) else kp.half().contiguous())
-  p_in = mask[:, 0, 0].contiguous() if use_idx and mask is not None else Tensor.zeros(B, 1, dtype=dtypes.int32, device=q_b.device)
-  if not (1 <= int(kp_in.shape[1]) <= (1 << 20) and 1 <= int(p_in.shape[-1]) <= 4096): return None
-  C = min(4 if ratio == 0 else 16, max(1, (128 if ratio == 0 else 256) // (B * (H // 16))))
-  o = _run_kernel("cdna_compressed_attn", (B, H, D), q_b.device, q_b.reshape(B, H, D).float().contiguous(), kw, kp_in, p_in,
-                  sinks.float().contiguous(), freqs.float().contiguous(), pos,
-                  B=B, H=H, D=D, S=sw, S_win=int(kw.shape[1]), P=int(kp_in.shape[1]), K_sel=int(p_in.shape[-1]),
-                  ratio=ratio, use_idx=int(use_idx), C=C, F_len=int(freqs.shape[0]), rope_dim=rope_dim)
-  return None if o is None else o.unsqueeze(1)
+  if not (1 <= int(kp_in.shape[1]) <= (1 << 20)): return None
+  if use_idx:
+    assert mask is not None
+    p_idx = mask.reshape(B, mask.shape[2], mask.shape[3]) if int(mask.shape[1]) == 1 else mask[:, 0]
+    p_in = p_idx.pad_to(p_idx.max_shape, value=-1).contiguous()
+  else: p_in = Tensor.zeros(B, T_pad, 1, dtype=dtypes.int32, device=q_b.device)
+  if not (1 <= int(p_in.shape[-1]) <= 4096): return None
+  if T_pad == 1: C = 4 if ratio == 0 else (32 if H_local <= 16 else 16)
+  else: C = 4 if T_pad <= 4 else 1
+  vt = T if isinstance(T, UOp) else T_pad
+  q_in = q_b.pad_to(q_b.max_shape).float().contiguous()
+  sinks_in = Tensor(sinks.uop.src[0]).reshape(sinks.shape).contiguous() if _is_buf_cast(sinks.uop, dtypes.float32) else sinks.float().contiguous()
+  o = _run_kernel("cdna_compressed_attn", (B, T_pad, H_local, D), q_b.device, q_in, kw, kp_in, p_in,
+                  sinks_in, freqs.float().contiguous(), pos, vt, axis=q_axis, B=B, H=H_local, T=T_pad, D=D, S=sw, S_win=int(kw.shape[1]),
+                  P=int(kp_in.shape[1]), K_sel=int(p_in.shape[-1]), ratio=ratio, use_idx=int(use_idx), C=C,
+                  F_len=int(freqs.shape[0]), rope_dim=rope_dim, ndev=ndev)
+  return None if o is None else o[:, :T, :, :]

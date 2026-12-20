@@ -689,29 +689,28 @@ class TestSlopKernelsUIR(unittest.TestCase):
   def test_exact_cdna_compressed_attn(self):
     dev, tgt = self._require_amd()
     if tgt[0] != 9: self.skipTest("CDNA required")
+    from tinygrad import function
     from tinygrad.llm.model import CompressedAttentionBlock, IndexerConfig, TransformerConfig
     rng, B, H, D, S, S_win, P, K_sel, ratio, rope_dim, pos = np.random.default_rng(149), 1, 16, 192, 16, 32, 32, 8, 2, 32, 45
-    q_np, kw_np = rng.normal(0, 0.3, (B, H, D)).astype(np.float32), rng.normal(0, 0.3, (B, S_win, D)).astype(np.float16)
+    q_np, kw_np = rng.normal(0, 0.3, (B, 1, H, D)).astype(np.float32), rng.normal(0, 0.3, (B, S_win, D)).astype(np.float16)
     kp_np, sink_np = rng.normal(0, 0.3, (B, P, D)).astype(np.float16), rng.normal(0, 0.5, (H,)).astype(np.float32)
-    idx_np = np.array([[0, 5, 11, 18, 21, -1, 3, -1]], dtype=np.int32)
+    idx_np = np.array([[[0, 5, 11, 18, 21, -1, 3, -1]]], dtype=np.int32)
     th = np.arange(80, dtype=np.float32)[:, None] / (10000.0 ** (np.arange(0, rope_dim, 2, dtype=np.float32) / rope_dim))[None, :]
     freqs_np = np.concatenate([np.cos(th), np.sin(th)], axis=-1)
     q_t, kw_t, kp_t, idx_t, sink_t, freqs_t = (Tensor(a) for a in (q_np, kw_np, kp_np, idx_np, sink_np, freqs_np))
     Tensor.realize(q_t, kw_t, kp_t, idx_t, sink_t, freqs_t)
-    got = _krun("cdna_compressed_attn", (B, H, D), dev, q_t, kw_t, kp_t, idx_t, sink_t, freqs_t, UOp.const(pos),
-                B=B, H=H, D=D, S=S, S_win=S_win, P=P, K_sel=K_sel, ratio=ratio, use_idx=1, C=4, F_len=80, rope_dim=rope_dim).numpy()
-    def _rot(x:np.ndarray, sign:float) -> np.ndarray:
-      out_r, c, s = x.copy(), freqs_np[pos, :rope_dim // 2], freqs_np[pos, rope_dim // 2:] * sign
+    got = _krun("cdna_compressed_attn", (B, 1, H, D), dev, q_t, kw_t, kp_t, idx_t, sink_t, freqs_t, UOp.const(pos), UOp.const(1),
+                B=B, H=H, T=1, D=D, S=S, S_win=S_win, P=P, K_sel=K_sel, ratio=ratio, use_idx=1, C=4, F_len=80, rope_dim=rope_dim, ndev=1).numpy()
+    def _rot(x:np.ndarray, p_i:int, sign:float) -> np.ndarray:
+      out_r, c, s = x.copy(), freqs_np[p_i, :rope_dim // 2], freqs_np[p_i, rope_dim // 2:] * sign
       e, o = x[..., -rope_dim::2], x[..., -rope_dim + 1::2]
       out_r[..., -rope_dim::2], out_r[..., -rope_dim + 1::2] = e * c - o * s, o * c + e * s
       return out_r
     k_all = np.concatenate([kw_np[0, [p % S_win for p in range(pos + 1 - S, pos + 1)]],
-                            kp_np[0, [int(i) for i in idx_np[0] if i >= 0]]], axis=0).astype(np.float32)
-    sc = np.concatenate([(_rot(q_np[0], 1.0) @ k_all.T) * (D ** -0.5), sink_np[:, None]], axis=-1)
+                            kp_np[0, [int(i) for i in idx_np[0, 0] if i >= 0]]], axis=0).astype(np.float32)
+    sc = np.concatenate([(_rot(q_np[0, 0], pos, 1.0) @ k_all.T) * (D ** -0.5), sink_np[:, None]], axis=-1)
     p_w = np.exp(sc - sc.max(-1, keepdims=True))
-    _close(got, _rot((p_w / p_w.sum(-1, keepdims=True))[:, :-1] @ k_all, -1.0)[None], 1e-2, 1e-2)
-    from tinygrad import function
-    from tinygrad.llm import ops as llm_ops
+    _close(got[0, 0], _rot((p_w / p_w.sum(-1, keepdims=True))[:, :-1] @ k_all, pos, -1.0), 1e-2, 1e-2)
     cfg = TransformerConfig(num_blocks=1, dim=64, hidden_dim=64, n_heads=16, n_kv_heads=16, head_dim=64, q_lora_rank=64, o_groups=1,
                             o_lora_rank=64, norm_eps=1e-5, rope_theta=10000.0, rope_dim=32, v_head_dim=64, max_context=256, vocab_size=32,
                             sliding_window=16, compress_ratios=(1,), compress_rope_theta=10000.0, kv_source_layers=(0,),
@@ -727,8 +726,36 @@ class TestSlopKernelsUIR(unittest.TestCase):
     self.assertEqual((m_t.dtype, m_t.shape), (dtypes.int32, (1, 1, 1, 8)))
     y_t.schedule_linear()  # verifies @function(precompile=True) + mask.clone() (no sibling AFTERs)
     self.assertEqual(blk._attend(Tensor.zeros(1, 8, 64, device=dev), (8,), None)[1].dtype, dtypes.bool)
-    self.assertIsNone(llm_ops.compressed_attn(Tensor.zeros(1, 8, H, D, device=dev), kw_t, kp_t, None, sink_t, freqs_t, 0,
-                                              sw=S, ratio=ratio, rope_dim=rope_dim))
+
+  def test_exact_cdna_compressed_attn_prefill(self):
+    _, tgt = self._require_amd()
+    if tgt[0] != 9: self.skipTest("CDNA required")
+    from tinygrad.llm import ops as llm_ops
+    rng, B, H, D, S, S_win, P, ratio, rope_dim, pos = np.random.default_rng(151), 1, 16, 64, 16, 32, 16, 2, 32, 0
+    q_np, kw_np = rng.normal(0, 0.3, (B, 8, H, D)).astype(np.float32), rng.normal(0, 0.3, (B, S_win, D)).astype(np.float16)
+    kp_np, sink_np = rng.normal(0, 0.3, (B, P, D)).astype(np.float16), rng.normal(0, 0.5, (H,)).astype(np.float32)
+    idx_np = np.tile(np.array([[[0, -1, 0, -1]]], dtype=np.int32), (1, 8, 1))
+    th = np.arange(16, dtype=np.float32)[:, None] / (10000.0 ** (np.arange(0, rope_dim, 2, dtype=np.float32) / rope_dim))[None, :]
+    freqs_np = np.concatenate([np.cos(th), np.sin(th)], axis=-1)
+    vt = UOp.variable("toks", 1, 8).bind(2)
+    got = llm_ops.compressed_attn(_rt(q_np)[:, :vt], _rt(kw_np), _rt(kp_np), _rt(idx_np)[:, None, :vt], _rt(sink_np), _rt(freqs_np), pos,
+                                  sw=S, ratio=ratio, rope_dim=rope_dim)
+    assert got is not None
+    self.assertIn("cdna_comp_attn_64h_direct", {u.arg.name for u in got.uop.toposort(enter_calls=True) if u.op is Ops.SINK and u.arg})
+    got_np = got.pad_to((B, 8, H, D)).numpy()[0, :2]
+    def _rot(x:np.ndarray, p_i:int, sign:float) -> np.ndarray:
+      out_r, c, s = x.copy(), freqs_np[p_i, :rope_dim // 2], freqs_np[p_i, rope_dim // 2:] * sign
+      e, o = x[..., -rope_dim::2], x[..., -rope_dim + 1::2]
+      out_r[..., -rope_dim::2], out_r[..., -rope_dim + 1::2] = e * c - o * s, o * c + e * s
+      return out_r
+    for ti in range(2):
+      w_lo, live_p = max(0, pos + ti + 1 - S), (pos + ti + 1) // ratio
+      k_w = kw_np[0, [p % S_win for p in range(w_lo, pos + ti + 1)]]
+      p_ids = [int(i) for i in idx_np[0, ti, :live_p] if 0 <= i < P]
+      k_all = (np.concatenate([k_w, kp_np[0, p_ids]], axis=0) if p_ids else k_w).astype(np.float32)
+      sc = np.concatenate([(_rot(q_np[0, ti], pos + ti, 1.0) @ k_all.T) * (D ** -0.5), sink_np[:, None]], axis=-1)
+      p_w = np.exp(sc - sc.max(-1, keepdims=True))
+      _close(got_np[ti], _rot((p_w / p_w.sum(-1, keepdims=True))[:, :-1] @ k_all, pos + ti, -1.0), 1e-2, 1e-2)
 
   def test_exact_cdna_gemm_2d(self):
     dev, tgt = self._require_amd()
