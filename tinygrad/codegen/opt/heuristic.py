@@ -3,7 +3,7 @@ from tinygrad.codegen.opt import Opt, OptOps, KernelOptError
 from tinygrad.helpers import getenv, DEBUG, prod, TC_OPT, TC_SELECT, TC_MIN_GLOBALS, USE_TC, IMAGE
 from tinygrad.uop.ops import Ops, UOp, resolve, AxisType
 from tinygrad.codegen.late.coalesce import image_valid_dims
-from tinygrad.codegen.opt.postrange import Scheduler
+from tinygrad.codegen.opt.postrange import Scheduler, split_targets
 
 def hand_coded_optimizations(k:Scheduler) -> Scheduler:
   # first try the tensor cores
@@ -150,7 +150,10 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
   except KernelOptError: pass
 
   # if nothing at all is upcasted and it's easy to, do an upcast
-  if not k.axes_of(AxisType.UPCAST) and (axes:=k.upcastable_dims()) and k.full_shape[axes[-1]] % 4 == 0:
+  if (not k.axes_of(AxisType.UPCAST)
+      and (axes:=[a for a in k.axes_of(*split_targets[AxisType.UPCAST], reduce=False)
+                  if isinstance(k.full_shape[a], int) or k.rngs[a].src[0].divides(4) is not None])
+      and k.rngs[axes[-1]].src[0].divides(4) is not None):
     k.apply_opt(Opt(OptOps.SPLIT, axes[-1], (4, AxisType.UPCAST)))
 
   # **** local groups ****
@@ -172,11 +175,12 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
     else:
       # prioritize making expand axes local
       local_axis_ranking = [(any(k.rngs[axis] not in b.src[1].get_idx().backward_slice for b in k.bufs), axis) \
-                              for axis in k.axes_of(AxisType.GLOBAL, AxisType.WEAK, reduce=False) if k.rngs[axis].src[0].op is Ops.CONST]
+                              for axis in k.axes_of(AxisType.GLOBAL, AxisType.WEAK, reduce=False)]
       to_local: list[tuple[UOp, int]] = []
       for _, axis in sorted(local_axis_ranking, key=lambda x: (-x[0], -x[1])):
         local_size = prod(sz for _, sz in to_local)
-        local_sz: int|None = next((x for x in ([32] * (axis == 0) + [16,8,4,3,2]) if k.full_shape[axis] % x == 0 and local_size * x <= 128), None)
+        local_sz: int|None = next((x for x in ([32] * (axis == 0) + [16,8,4,3,2])
+                                   if k.rngs[axis].src[0].divides(x) is not None and local_size * x <= 128), None)
         if local_sz is not None: to_local.append((k.rngs[axis], local_sz))
       for rng, local_sz in sorted(to_local[:3], key=lambda x: k.rngs.index(x[0])):
         k.apply_opt(Opt(OptOps.SPLIT, k.rngs.index(rng), (local_sz, AxisType.LOCAL)))

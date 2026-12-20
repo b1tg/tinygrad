@@ -249,5 +249,13 @@ class TestSymbolicOps(unittest.TestCase):
     np.testing.assert_equal((vi < 5).where(t, 0).numpy(), [1., 2.])
     np.testing.assert_equal(vi.isclose(Tensor([3., 4.])).numpy(), [True, False])
 
+  def test_symbolic_flat_divisible(self):
+    a_np = np.arange(8 * 128, dtype=np.float32).reshape(8, 128)
+    a = Tensor(a_np).realize()
+    for i in (1, 5):
+      vi = Variable("i", 1, 8).bind(i)
+      got = (a[:vi].contiguous().reshape(-1) * 2.0 + 1.0)[:i * 128].numpy()
+      np.testing.assert_allclose(got, a_np[:i].reshape(-1) * 2.0 + 1.0, atol=1e-5, rtol=1e-5)
+
 if __name__ == '__main__':
   unittest.main()

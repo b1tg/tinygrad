@@ -190,5 +190,18 @@ class TestLinearizerRewrite(unittest.TestCase):
     rngs, ends = [u for u in uops if u.op is Ops.RANGE], [u for u in uops if u.op is Ops.END]
     self.assertEqual([e.src[1] for e in ends], rngs[::-1])
 
+  def test_symbolic_mul_heuristic_opts(self):
+    from tinygrad.codegen.opt.postrange import apply_opts
+    ren = AMDLLVMRenderer(Target(device="AMD", arch="gfx942"))
+    p1 = UOp.variable("toks", 1, 64).bind(5)
+    def _opts(t:Tensor) -> tuple[Opt, ...]:
+      with Context(NOOPT=0): return apply_opts(t.schedule_linear().src[-1].src[0], ren).arg.applied_opts
+    a = Tensor.empty(64, 128, device="NULL")[:p1].contiguous().reshape(-1)
+    self.assertEqual(_opts(a + 1.0), (Opt(OptOps.SPLIT, 0, (4, AxisType.UPCAST)), Opt(OptOps.SPLIT, 0, (32, AxisType.LOCAL))))
+    b = Tensor.empty(64, 128, 3, device="NULL")[:p1].contiguous().reshape(-1, 3)
+    self.assertEqual(_opts(b + 1.0), (Opt(OptOps.SPLIT, 0, (32, AxisType.LOCAL)), Opt(OptOps.SPLIT, 1, (3, AxisType.LOCAL))))
+    c = Tensor.empty(64, device="NULL")[:p1]
+    self.assertEqual(_opts(c + 1.0), ())
+
 if __name__ == '__main__':
   unittest.main()
