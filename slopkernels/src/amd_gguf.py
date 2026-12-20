@@ -6,7 +6,7 @@ from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops
 
 from slopkernels.src.amd import (MFMA_ARG, WMMA_ARG, _amd_byte_perm, _amd_fdot2, _amd_load, _cvt_pk_f16, _ds_bpermute,
-                                 _fast_fmax, _lane_xor, _nat, _reg, warp_reduce)
+                                 _fast_fmax, _lane_xor, _nat, _rcpf, _reg, warp_reduce)
 
 GGML_BLOCK_SIZE, Q8_GROUP_SIZE = 256, 32
 Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K = 8, 10, 11, 12, 13, 14
@@ -2809,6 +2809,7 @@ def _rdna4_gemm_fp8_dense_kernel(out:UOp, raw:UOp, xt:UOp, xsc:UOp, grid:UOp, *,
 # ******** CDNA MFMA 16x16x16 Routed MoE Prefill ********
 
 _CDNA_MOE_QUANTS = (Q8_0, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ1_S)
+MFMA_FP8_ARG = ((16, 16, 32), 64)
 
 def _ld_u32_a2(rq_u16:UOp, off:UOp) -> UOp:
   return _nat("({{ unsigned int _v; __builtin_memcpy(&_v, (const void*)({0}), 4); _v; }})", dtypes.uint32, rq_u16[off], inline=False)
@@ -2931,7 +2932,7 @@ def _cdna_moe_mfma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, tok_idx:UOp, tile_e
     af[ti_o, nj_o, r].load().cast(out.dtype)) for r in range(4))).end(nj_o, ti_o)
   return st.end(lane, wave, gid).sink(arg=KernelInfo(name="linear_quant_moe_mfma", opts_to_apply=()))
 
-# ******** CDNA MFMA 16x16x16 2D Quantized GEMM (dense + grouped) ********
+# ******** CDNA MFMA 16x16x16 2D & OTF FP8 Quantized GEMM (dense + grouped) ********
 
 @functools.cache
 def _cdna_gemm_2d_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, *, m_tok:UOp, out_features:UOp, in_features:UOp,
@@ -2963,3 +2964,191 @@ def _cdna_gemm_2d_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, *, m_tok:UOp, out_fe
   return out[(om_raw.minimum(m_tok - 1) * groups + grp_g).valid(om_raw < m_tok), gn.valid(gn_ok)].store(
     af[ti_o, r_o].load().cast(out.dtype)).end(r_o, ti_o, lane, wave, gid).sink(
     arg=KernelInfo(name="cdna_gemm_2d", opts_to_apply=()))
+
+@functools.cache
+def _cdna_zero_out_kernel(out:UOp) -> UOp:
+  n = out.shape[0] * out.shape[1]
+  out_f, n4, z = out.flatten(), n // 4, UOp.const(0.0, dtypes.float32)
+  gid, lane = UOp.range((n4 + 255) // 256, 0, AxisType.GLOBAL), UOp.range(256, 1, AxisType.LOCAL)
+  idx = (gid * 256 + lane) * 4
+  ok, idx_s = idx < n, idx.minimum(n - 4)
+  return UOp.group(*(out_f[(idx_s + j).valid(ok)].store(z) for j in range(4))).end(lane, gid).sink(
+    arg=KernelInfo(name="cdna_zero_out", opts_to_apply=()))
+
+@functools.cache
+def _cdna_quant_x_fp8_128_kernel(x_fp8:UOp, x_sc:UOp, x:UOp, *, groups:UOp, m_tok:UOp, vtok:UOp) -> UOp:
+  n_128, v_m = x_sc.shape[1], vtok.minimum(m_tok).maximum(1)
+  n_items = groups * v_m * n_128
+  gid, lane = UOp.range((n_items + 1) // 2, 0, AxisType.GLOBAL), UOp.range(64, -1, AxisType.WARP)
+  hw, l32 = lane >> 5, lane & 31
+  item, ok = (gid * 2 + hw).minimum(n_items - 1), (gid * 2 + hw) < n_items
+  r, kb = item // n_128, item % n_128
+  xv = _amd_load(x[r, kb * 128 + l32 * 4], 4)
+  mx = _fast_fmax(_fast_fmax(_fabs(xv[0]), _fabs(xv[1])), _fast_fmax(_fabs(xv[2]), _fabs(xv[3])))
+  for msk in (1, 2, 4, 8, 16): mx = _fast_fmax(mx, _lane_xor(mx, msk, dpp=False))
+  sc = _fast_fmax(mx * UOp.const(1.0 / 224.0, dtypes.float32), UOp.const(1e-12, dtypes.float32))
+  pk = _pack4_fp8(*(xv[j] * _rcpf(sc, inline=False) for j in range(4)))
+  return UOp.group(x_fp8[r.valid(ok), kb * 32 + l32].store(pk), x_sc[r.valid(ok), kb.valid(l32.eq(0))].store(sc)).end(lane, gid).sink(
+    arg=KernelInfo(name="cdna_qx_fp8_128", opts_to_apply=()))
+
+@functools.cache
+def _cdna_gemm_fp8_kernel(out:UOp, raw:UOp, x_fp8:UOp, x_sc:UOp, *, m_tok:UOp, out_features:UOp, in_features:UOp, ggml_type:UOp,
+                          groups:UOp, wm:UOp, tm:UOp, tn:UOp, vtok:UOp, sk:UOp) -> UOp:
+  wn, bk = 2, 128
+  bm, bn, waves = wm * tm * 16, wn * tn * 16, wm * wn
+  threads, bk_u32 = waves * 64, bk // 4
+  v_m = vtok.minimum(m_tok).maximum(1)
+  m_blks, n_blks, n_kb_tot = (v_m + bm - 1) // bm, (out_features + bn - 1) // bn, in_features // bk
+  kb_per_sk = n_kb_tot // sk
+  gid = UOp.range(groups * m_blks * n_blks * sk, 0, AxisType.GLOBAL)
+  wave, lane = UOp.range(waves, 1, AxisType.LOCAL), UOp.range(64, -1, AxisType.WARP)
+  tid, col, lg, wm_i, wn_i = wave * 64 + lane, lane % 16, lane // 16, wave // wn, wave % wn
+  k_s, rem0 = gid % sk, gid // sk
+  nb, rem = rem0 % n_blks, rem0 // n_blks
+  mb, grp_g = rem % m_blks, rem // m_blks
+  a_lds, asc_lds = UOp.alloc((bm, bk_u32 + 2), dtypes.uint32, addrspace=AddrSpace.LOCAL), UOp.alloc((bm,), dtypes.float32, addrspace=AddrSpace.LOCAL)
+  b_lds, bsc_lds = UOp.alloc((bn, bk_u32 + 2), dtypes.uint32, addrspace=AddrSpace.LOCAL), UOp.alloc((bn,), dtypes.float32, addrspace=AddrSpace.LOCAL)
+  acc, c4b, eps_f = _reg((tm, tn, 4), 0.0), UOp.const(0x4b000000, dtypes.uint32), UOp.const(1e-12, dtypes.float32)
+  rows_ap, rows_bp = threads // 8, threads // 4
+  a_iters, b_iters = ((bm + rows_ap - 1) // rows_ap).maximum(1), ((bn + rows_bp - 1) // rows_bp).maximum(1)
+  qtypes = (Q8_0, Q5_K, Q6_K)
+  b_reg_w = _qswitch(ggml_type, [(Q8_0, UOp.const(9, dtypes.weakint)), (Q5_K, UOp.const(10, dtypes.weakint)), (Q6_K, UOp.const(8, dtypes.weakint))])
+  a_reg, asc_reg = UOp.alloc((a_iters, 4), dtypes.uint32, addrspace=AddrSpace.REG), UOp.alloc((a_iters,), dtypes.float32, addrspace=AddrSpace.REG)
+  b_reg = UOp.alloc((b_iters, b_reg_w), dtypes.uint32, addrspace=AddrSpace.REG)
+  k8_a, r_a0, bg_b, r_b0 = tid & 7, tid >> 3, tid & 3, tid >> 2
+  def _load_a(kb_v:UOp, deps:tuple[UOp, ...], rid:int) -> UOp:
+    la = UOp.range(a_iters, rid)
+    row = (mb * bm + (la * rows_ap + r_a0).minimum(bm - 1)).minimum(v_m - 1) * groups + grp_g
+    av = _amd_load((x_fp8.after(*deps) if deps else x_fp8)[row, kb_v * 32 + k8_a * 4], 4)
+    sv = (x_sc.after(*deps) if deps else x_sc)[row, kb_v].load()
+    da, ds = a_reg.after(*deps, la), asc_reg.after(*deps, la)
+    return UOp.group(*(da[la, j].store(av[j]) for j in range(4)), ds[la].store(sv)).end(la)
+  def _load_b(kb_v:UOp, deps:tuple[UOp, ...], rid:int) -> UOp:
+    lb = UOp.range(b_iters, rid)
+    gn = (nb * bn + (lb * rows_bp + r_b0).minimum(bn - 1)).minimum(out_features - 1)
+    sb, hsb = gn * (in_features // 256) + kb_v // 2, kb_v % 2
+    def _ld_q(q:int) -> UOp:
+      rq_d = _qraw(raw, q).after(*deps) if deps else _qraw(raw, q)
+      e_off = grp_g * (out_features * in_features * (QUANT_SIZES[q] // rq_d.dtype.itemsize) // 256)
+      if q == Q8_0:
+        base = e_off + (gn * (in_features // 32) + kb_v * 4 + bg_b) * 17
+        vs = [_ld_u32_a2(rq_d, base + 1 + j * 2) for j in range(8)] + [rq_d[base].load().cast(dtypes.uint32)]
+      elif q == Q5_K:
+        base, sub = e_off + sb * 44, hsb * 4 + bg_b
+        qs_b, qh_b = base + 12 + (sub // 2) * 8 + (bg_b & 1) * 4, base + 4 + bg_b * 2
+        vs = [rq_d[qs_b + j].load() for j in range(4)] + [rq_d[qh_b + j].load() for j in range(2)] + [rq_d[base + j].load() for j in range(4)]
+      else:
+        base, sub = e_off + sb * 105, hsb * 4 + bg_b
+        ql_b, qh_b = base + hsb * 32 + (bg_b & 1) * 16 + (bg_b // 2) * 8, base + 64 + hsb * 16 + bg_b * 4
+        vs = [_ld_u32_a2(rq_d, ql_b + j * 2) for j in range(4)] + [_ld_u32_a2(rq_d, qh_b + j * 2) for j in range(2)] + [
+          rq_d[base + 96 + sub].load().cast(dtypes.uint32), rq_d[base + 104].load().cast(dtypes.uint32)]
+      db = b_reg.after(*deps, lb)
+      return UOp.group(*(db[lb, j].store(vs[j]) for j in range(len(vs))))
+    return _qswitch(ggml_type, [(q, _ld_q(q)) for q in qtypes]).end(lb)
+  def _store_a(ar_in:UOp, asr_in:UOp, dep:UOp, rid:int) -> UOp:
+    la = UOp.range(a_iters, rid)
+    ar = la * rows_ap + r_a0
+    ok_a, ars = ar < bm, ar.minimum(bm - 1)
+    return UOp.group(*(a_lds.after(dep)[ars.valid(ok_a), k8_a * 4 + j].store(ar_in[la, j].load()) for j in range(4)),
+                     asc_lds.after(dep)[ars.valid(ok_a & k8_a.eq(0))].store(asr_in[la].load())).end(la)
+  def _store_b(br_in:UOp, kb_v:UOp, dep:UOp, rid:int) -> UOp:
+    lb = UOp.range(b_iters, rid)
+    br = lb * rows_bp + r_b0
+    ok_b, brs, hsb, zf = br < bn, br.minimum(bn - 1), kb_v % 2, UOp.const(0.0, dtypes.float32)
+    q_arr, p_sc = UOp.alloc((8,), dtypes.uint32, addrspace=AddrSpace.REG), UOp.alloc((5,), dtypes.float32, addrspace=AddrSpace.REG)
+    def _put_sc(bsc:UOp, s0:UOp, s1:UOp, off_f:float, add_b:UOp) -> UOp:
+      return UOp.group(p_sc.after(dep, lb)[0].store(bsc), p_sc.after(dep, lb)[1].store(s0), p_sc.after(dep, lb)[2].store(s1),
+                       p_sc.after(dep, lb)[3].store(UOp.const(off_f, dtypes.float32)), p_sc.after(dep, lb)[4].store(add_b))
+    def _st_q(q:int) -> UOp:
+      if q == Q8_0:
+        sc = _half(br_in[lb, 8].load())
+        sm = _fabs(sc)
+        for msk in (1, 2): sm = _fast_fmax(sm, _lane_xor(sm, msk, dpp=False))
+        bsc = _fast_fmax(sm * UOp.const(128.0 / 224.0, dtypes.float32), eps_f)
+        sn, c80, jq = sc * _rcpf(bsc, inline=False), UOp.const(0x80808080, dtypes.uint32), UOp.range(8, rid + 20)
+        return UOp.group(q_arr.after(dep, lb)[jq].store(br_in[lb, jq].load() ^ c80).end(jq), _put_sc(bsc, sn, sn, -8388736.0, zf))
+      elif q == Q5_K:
+        sub = hsb * 4 + bg_b
+        w0, w1, w2, w3 = br_in[lb, 6].load(), br_in[lb, 7].load(), br_in[lb, 8].load(), br_in[lb, 9].load()
+        d_f, dm_f, hi4, s3 = _half(w0 & 0xffff), _half(w0 >> 16), sub >= 4, ((sub & 3) * 8).cast(dtypes.uint32)
+        sc_lo, mn_lo, b_hi = ((sub < 4).where(w1, w2) >> s3) & 63, ((sub < 4).where(w2, w3) >> s3) & 63, (w3 >> s3) & 255
+        sc_hi = (b_hi & 15) | (((w1 >> (((sub & 3) * 8 + 6).cast(dtypes.uint32))) & 3) << 4)
+        mn_hi = (b_hi >> 4) | (((w2 >> (((sub & 3) * 8 + 6).cast(dtypes.uint32))) & 3) << 4)
+        ds, ndm = d_f * hi4.where(sc_hi, sc_lo).float(), -(dm_f * hi4.where(mn_hi, mn_lo).float())
+        sm = _fast_fmax(_fabs(ndm), _fabs(ds * UOp.const(31.0, dtypes.float32) + ndm))
+        for msk in (1, 2): sm = _fast_fmax(sm, _lane_xor(sm, msk, dpp=False))
+        bsc = _fast_fmax(sm * UOp.const(1.0 / 224.0, dtypes.float32), eps_f)
+        inv_b = _rcpf(bsc, inline=False)
+        ds_n, ndm_n, is_ev, base_l = ds * inv_b, ndm * inv_b, (bg_b & 1).eq(0), (lane // 4) * 4
+        qs_sh, qh_sh, jq = ((sub & 1) * 4).cast(dtypes.uint32), sub.cast(dtypes.uint32), UOp.range(4, rid + 21)
+        vj = br_in[lb, jq].load()
+        pj, qhv = _lane_xor(vj, 1, dpp=False), (jq & 1).eq(0).where(br_in[lb, 4].load(), br_in[lb, 5].load())
+        qh0 = _ds_bpermute(((base_l + jq // 2).cast(dtypes.int32)) << 2, qhv, inline=False)
+        qh1 = _ds_bpermute(((base_l + 2 + jq // 2).cast(dtypes.int32)) << 2, qhv, inline=False)
+        st_q = UOp.group(
+          q_arr.after(dep, lb)[jq].store(((is_ev.where(vj, pj) >> qs_sh) & 0x0f0f0f0f) | (((qh0 >> qh_sh) & 0x01010101) << 4)),
+          q_arr.after(dep, lb)[jq + 4].store(((is_ev.where(pj, vj) >> qs_sh) & 0x0f0f0f0f) | (((qh1 >> qh_sh) & 0x01010101) << 4))).end(jq)
+        return UOp.group(st_q, _put_sc(bsc, ds_n, ds_n, -8388608.0, ndm_n))
+      else:
+        sc_w, d_f = br_in[lb, 6].load(), _half(br_in[lb, 7].load())
+        s0_i = (sc_w & 255).cast(dtypes.uint8).bitcast(dtypes.int8).float()
+        s1_i = ((sc_w >> 8) & 255).cast(dtypes.uint8).bitcast(dtypes.int8).float()
+        sm = _fast_fmax(_fabs(s0_i), _fabs(s1_i))
+        for msk in (1, 2): sm = _fast_fmax(sm, _lane_xor(sm, msk, dpp=False))
+        bsc = _fast_fmax(_fabs(d_f) * sm * UOp.const(32.0 / 224.0, dtypes.float32), eps_f)
+        d_n = d_f * _rcpf(bsc, inline=False)
+        s0, s1, is_l2, base_l = s0_i * d_n, s1_i * d_n, bg_b < 2, (lane // 4) * 4
+        ql_sh, qh_sh, jq = ((bg_b // 2) * 4).cast(dtypes.uint32), (bg_b * 2).cast(dtypes.uint32), UOp.range(4, rid + 22)
+        vj = br_in[lb, jq].load()
+        pj, qhv = _lane_xor(vj, 2, dpp=False), (jq & 1).eq(0).where(br_in[lb, 4].load(), br_in[lb, 5].load())
+        qh0 = _ds_bpermute(((base_l + jq // 2).cast(dtypes.int32)) << 2, qhv, inline=False)
+        qh1 = _ds_bpermute(((base_l + 2 + jq // 2).cast(dtypes.int32)) << 2, qhv, inline=False)
+        st_q = UOp.group(
+          q_arr.after(dep, lb)[jq].store(((is_l2.where(vj, pj) >> ql_sh) & 0x0f0f0f0f) | (((qh0 >> qh_sh) & 0x03030303) << 4)),
+          q_arr.after(dep, lb)[jq + 4].store(((is_l2.where(pj, vj) >> ql_sh) & 0x0f0f0f0f) | (((qh1 >> qh_sh) & 0x03030303) << 4))).end(jq)
+        return UOp.group(st_q, _put_sc(bsc, s0, s1, -8388640.0, zf))
+    prep = _qswitch(ggml_type, [(q, _st_q(q)) for q in qtypes])
+    qa, ps, jf = q_arr.after(prep), p_sc.after(prep), UOp.range(8, rid + 23)
+    w_fp8 = _pack4_fp8(*((_amd_byte_perm(c4b, qa[jf].load(), UOp.const(0x07060500 + b, dtypes.uint32)).bitcast(dtypes.float32) + ps[3].load()) *
+                         (jf < 4).where(ps[1].load(), ps[2].load()) + ps[4].load() for b in range(4)))
+    return UOp.group(b_lds.after(prep)[brs.valid(ok_b), bg_b * 8 + jf].store(w_fp8).end(jf),
+                     bsc_lds.after(prep)[brs.valid(ok_b & bg_b.eq(0))].store(ps[0].load())).end(lb)
+  kb_start = k_s * kb_per_sk
+  init_d, kb_i = UOp.group(_load_a(kb_start, (), 11), _load_b(kb_start, (), 12)), UOp.range(kb_per_sk, 10)
+  kb = kb_start + kb_i
+  bar1 = UOp.group(_store_a(a_reg.after(init_d, kb_i), asc_reg.after(init_d, kb_i), kb_i, 13),
+                   _store_b(b_reg.after(init_d, kb_i), kb, kb_i, 14)).barrier()
+  has_nxt = UOp.range((kb_i + 1 < kb_per_sk).cast(dtypes.weakint), 15)
+  kb_nxt, d_nxt = (kb + 1).minimum(n_kb_tot - 1), (UOp.group(bar1, has_nxt),)
+  nxt_d = UOp.group(_load_a(kb_nxt, d_nxt, 16), _load_b(kb_nxt, d_nxt, 17)).end(has_nxt)
+  a_r, asc_r, b_r, bsc_r = a_lds.after(bar1), asc_lds.after(bar1), b_lds.after(bar1), bsc_lds.after(bar1)
+  sub_acc, ks = _reg((tm, tn, 4), 0.0, bar1), UOp.range(4, 18)
+  af_r, bf_r = UOp.alloc((tm, 2), dtypes.uint32, addrspace=AddrSpace.REG), UOp.alloc((tn, 2), dtypes.uint32, addrspace=AddrSpace.REG)
+  mi_l, nj_l = UOp.range(tm, 19), UOp.range(tn, 20)
+  ra, rb_i = (wm_i * tm + mi_l) * 16 + col, (wn_i * tn + nj_l) * 16 + col
+  ld_af = UOp.group(af_r.after(bar1, ks)[mi_l, 0].store(a_r[ra, ks * 8 + lg * 2].load()),
+                    af_r.after(bar1, ks)[mi_l, 1].store(a_r[ra, ks * 8 + lg * 2 + 1].load())).end(mi_l)
+  ld_bf = UOp.group(bf_r.after(bar1, ks)[nj_l, 0].store(b_r[rb_i, ks * 8 + lg * 2].load()),
+                    bf_r.after(bar1, ks)[nj_l, 1].store(b_r[rb_i, ks * 8 + lg * 2 + 1].load())).end(nj_l)
+  af_u, bf_u, mi_c, nj_c = af_r.after(ld_af), bf_r.after(ld_bf), UOp.range(tm, 21), UOp.range(tn, 22)
+  s_done = sub_acc[mi_c, nj_c].store(UOp.wmma(
+    UOp.stack(af_u[mi_c, 0].load(), af_u[mi_c, 1].load()).bitcast(dtypes.fp8e4m3fnuz),
+    UOp.stack(bf_u[nj_c, 0].load(), bf_u[nj_c, 1].load()).bitcast(dtypes.fp8e4m3fnuz),
+    sub_acc.after(kb_i, bar1, ks, mi_c, nj_c)[mi_c, nj_c], *MFMA_FP8_ARG)).end(nj_c, mi_c, ks)
+  sa_f, mi_u, nj_u = sub_acc.after(s_done), UOp.range(tm, 23), UOp.range(tn, 24)
+  bsc_u = bsc_r[(wn_i * tn + nj_u) * 16 + col].load()
+  upd = UOp.group(*(acc[mi_u, nj_u, r].store(
+    acc.after(kb_i, bar1)[mi_u, nj_u, r].load() + sa_f[mi_u, nj_u, r].load() * (bsc_u * asc_r[(wm_i * tm + mi_u) * 16 + lg * 4 + r].load()))
+    for r in range(4))).end(nj_u, mi_u)
+  k_done = UOp.group(nxt_d, upd).barrier().end(kb_i)
+  af, mi_o, nj_o, r_o = acc.after(k_done), UOp.range(tm, 25), UOp.range(tn, 26), UOp.range(4, 27)
+  om_base, gn_o = mb * bm + (wm_i * tm + mi_o) * 16 + lg * 4 + r_o, nb * bn + (wn_i * tn + nj_o) * 16 + col
+  ok_n, gn_s = gn_o < out_features, gn_o.minimum(out_features - 1)
+  row_o, ok_m = om_base.minimum(m_tok - 1) * groups + grp_g, om_base < m_tok
+  st_dir = out[row_o.valid(ok_m), gn_s.valid(ok_n)].store(af[mi_o, nj_o, r_o].load().cast(out.dtype))
+  ato_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+  st_ato = ato_r.after(k_done, mi_o, nj_o, r_o)[0].store(_nat(
+    "({{ if ({2}) __builtin_amdgcn_global_atomic_fadd_f32(({0}), ({1})); 0; }})", dtypes.int32,
+    out[row_o, gn_s], af[mi_o, nj_o, r_o].load(), ok_m & ok_n, inline=False))
+  return UOp(Ops.WHERE, src=(sk > 1, st_ato, st_dir)).end(r_o, nj_o, mi_o, lane, wave, gid).sink(
+    arg=KernelInfo(name="cdna_gemm_fp8", opts_to_apply=()))

@@ -25,6 +25,7 @@ def _ds_bpermute(a:UOp, v:UOp, inline:bool=True) -> UOp:
 def _fast_exp2(v:UOp) -> UOp: return _nat("__builtin_amdgcn_exp2f({})", dtypes.float32, v)
 def _fast_log2(v:UOp) -> UOp: return _nat("__builtin_amdgcn_logf({})", dtypes.float32, v)
 def _fast_fmax(a:UOp, b:UOp) -> UOp: return _nat("__builtin_fmaxf({0}, {1})", dtypes.float32, a, b)
+def _rcpf(v:UOp, inline:bool=True) -> UOp: return _nat("__builtin_amdgcn_rcpf({0})", dtypes.float32, v, inline=inline)
 def _cvt_pk_f16(a:UOp, b:UOp, inline:bool=True) -> UOp:
   return _nat("__builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz({0}, {1}))", dtypes.uint32, a, b, inline=inline)
 def _amd_fdot2(a:UOp, b:UOp, c:UOp) -> UOp:

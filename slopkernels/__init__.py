@@ -395,6 +395,22 @@ def _b_cdna_comp_attn() -> UOp:
   cp = k_part.call(partial, stats, p_q, p_kw, p_kp, p_idx, p_sink, p_frq, pos)
   return UOp.sink(k_comb.call(p_out, partial.after(cp), stats.after(cp), p_frq, pos))
 
+def _b_cdna_gemm_fp8() -> UOp:
+  qt, m_tok, outf, inf = _t("qtype", 8, 14), _t("m_tok", 64, 65536), _t("out_features", 64), _t("in_features", 256)
+  rb, grp, wm, tm, tn, sk = (_t("raw_bytes", 1, 1 << 40), _t("groups", 1, 64), _t("wm", 2, 4), _t("tm", 2, 4), _t("tn", 2, 5), _t("sk", 1, 8))
+  rows, n_128, vtok = grp * m_tok, inf // 128, _v(3, "valid_tokens")
+  p_out, p_raw, p_x = _p(0, (rows, outf), "f32"), _p(1, (rb,), "u8"), _p(2, (rows, inf), "f32")
+  x_fp8, x_sc = UOp.alloc((rows, inf // 4), dtypes.uint32, slot=0), UOp.alloc((rows, n_128), dtypes.float32, slot=1)
+  k_qx = _gguf._cdna_quant_x_fp8_128_kernel(_p(0, (rows, inf // 4), "u32"), _p(1, (rows, n_128), "f32"), _p(2, (rows, inf), "f32"),
+                                            groups=grp, m_tok=m_tok, vtok=_v(3, "valid_tokens"))
+  cq = k_qx.call(x_fp8, x_sc, p_x, vtok)
+  k_z = _gguf._cdna_zero_out_kernel(_p(0, (rows, outf), "f32"))
+  k_g = _gguf._cdna_gemm_fp8_kernel(_p(0, (rows, outf), "f32"), _p(1, (rb,), "u8"), _p(2, (rows, inf // 4), "u32"),
+                                    _p(3, (rows, n_128), "f32"), m_tok=m_tok, out_features=outf, in_features=inf, ggml_type=qt,
+                                    groups=grp, wm=wm, tm=tm, tn=tn, vtok=_v(4, "valid_tokens"), sk=sk)
+  return UOp(Ops.WHERE, src=(sk > 1, UOp.sink(k_g.call(p_out.after(k_z.call(p_out)), p_raw, x_fp8.after(cq), x_sc.after(cq), vtok)),
+                             UOp.sink(k_g.call(p_out, p_raw, x_fp8.after(cq), x_sc.after(cq), vtok))))
+
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
   "amd_gemv_quant_f32": _b_qgemv,
@@ -408,6 +424,7 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "amd_loop_ctrl": _b_loop_ctrl,
   "amd_indexer_topk": _b_indexer_topk,
   "cdna_compressed_attn": _b_cdna_comp_attn,
+  "cdna_gemm_fp8": _b_cdna_gemm_fp8,
 }
 
 def _emit(name:str) -> str:

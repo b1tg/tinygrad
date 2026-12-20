@@ -755,5 +755,22 @@ class TestSlopKernelsUIR(unittest.TestCase):
     self.assertIn("cdna_gemm_2d", {u.arg.name for u in out1.uop.toposort(enter_calls=True) if u.op is Ops.SINK and u.arg})
     _close(out1.numpy()[:16], x1_np[:16].astype(np.float32) @ ref_iq1.T, 3e-2, 3e-2)
 
+  def _check_cdna_gemm_fp8(self, qname:str, sk:int):
+    dev, tgt = self._require_amd()
+    if tgt[0] != 9: self.skipTest("CDNA only")
+    from slopkernels.bench import _QUANT_META, _dequant_rows_np, _make_tile_np
+    qtype, blk = _QUANT_META[qname][:2]
+    tile = _make_tile_np(qname, seed=13)
+    w = _rt(np.resize(tile, 64 * 256 * blk // 256))
+    ref_w = _dequant_rows_np(tile, qtype, 0, 64, 256 * blk // 256, 256)
+    x_np = np.random.default_rng(59).normal(0, 0.3, (64, 256)).astype(np.float32)
+    out = _krun("cdna_gemm_fp8", (64, 64), dev, w, _rt(x_np), UOp.const(37), qtype=qtype, m_tok=64, out_features=64, in_features=256,
+                raw_bytes=int(w.numel()), groups=1, wm=2, tm=2, tn=2, sk=sk)
+    _close(out.numpy()[:37], x_np[:37] @ ref_w.T, 8e-2, 8e-2)
+
+  def test_exact_cdna_gemm_fp8_q6k(self): self._check_cdna_gemm_fp8("Q6_K", 1)
+  def test_exact_cdna_gemm_fp8_q5k(self): self._check_cdna_gemm_fp8("Q5_K", 1)
+  def test_exact_cdna_gemm_fp8_q8_splitk(self): self._check_cdna_gemm_fp8("Q8_0", 2)
+
 if __name__ == "__main__":
   unittest.main()

@@ -86,10 +86,24 @@ def linear_quant(packed:Tensor, x:Tensor, ggml_type:int, *, in_features:int, out
   else: x_in = xp
   out_axis = 0 if groups > 1 and x_axis is not None else None if w_axis is None else 1 - w_axis
   raw_bytes = int(prod(int(d) for d in packed.uop.max_shard_shape))
+  m_fp8 = rows if groups > 1 else tokens
+  use_fp8 = (target[0] == 9 and ggml_type in (8, 13, 14) and in_f % 256 == 0 and local_out >= 512 and local_out % 64 == 0
+             and 128 <= m_fp8 <= 65536 and m_fp8 % 64 == 0 and (groups == 1 or cdna_grp))
   out_shape = _shard_shape((splits * tokens, out_f), out_axis, ndev)
   sym_t = x.ndim == (4 if groups > 1 else 3) and x_shape[0] == 1 and isinstance(x.shape[1], UOp) and (groups > 1 or out_shape[0] == tokens)
   vt: int|UOp = x.shape[1] if sym_t else (rows if groups > 1 else out_shape[0])
-  if (groups == 1 and tokens % 16 == 0 and local_out % 16 == 0) or cdna_grp:
+  if use_fp8:
+    x_f32 = x_in.float().contiguous() if grp_sh else x_in.float().contiguous().reshape(tokens, in_features)
+    w256_128, w256_160 = local_grp * (m_fp8 // 256) * ceildiv(local_out, 128), local_grp * (m_fp8 // 256) * ceildiv(local_out, 160)
+    w128_128, n_kb, sk = local_grp * (m_fp8 // 128) * ceildiv(local_out, 128), in_f // 128, 1
+    if m_fp8 >= 256 and local_out % 160 == 0 and 200 <= w256_160 <= 304 < w256_128: wm, tm, tn = 4, 4, 5
+    elif m_fp8 >= 256 and w256_128 >= 384: wm, tm, tn = 4, 4, 4
+    elif w128_128 >= 150: wm, tm, tn = (4, 2, 4) if (w128_128 < 256 and ggml_type != 8) else (2, 4, 4)
+    elif n_kb >= 32 and n_kb % 4 == 0 and w128_128 * 4 <= 304: wm, tm, tn, sk = 4, 2, 4, 4
+    else: wm, tm, tn = 2, 2, 2
+    out = _run_kernel("cdna_gemm_fp8", out_shape, dev, packed, x_f32, vt, axis=out_axis, qtype=ggml_type, m_tok=m_fp8,
+                      out_features=local_out, in_features=in_f, raw_bytes=raw_bytes, groups=local_grp, wm=wm, tm=tm, tn=tn, sk=sk)
+  elif (groups == 1 and tokens % 16 == 0 and local_out % 16 == 0) or cdna_grp:
     arch = "cdna" if target[0] == 9 else "rdna4" if target[0] == 12 else "rdna3"
     x_f16 = x_in.half().contiguous().reshape(out_shape[0], in_f) if x_axis is None and groups == 1 else x_in.half().contiguous()
     m_eff = rows if groups > 1 else out_shape[0]
