@@ -319,3 +319,48 @@ def compressed_attn(q_b:Tensor, kw:Tensor, kp:Tensor|None, mask:Tensor|None, sin
                   P=int(kp_in.shape[1]), K_sel=int(p_in.shape[-1]), ratio=ratio, use_idx=int(use_idx), C=C,
                   F_len=int(freqs.shape[0]), rope_dim=rope_dim, ndev=ndev)
   return None if o is None else o[:, :T, :, :]
+
+def _pack_cdna_mask(picked:Tensor, cand:Tensor) -> Tensor:
+  w = max(int(picked.shape[-1]), int(cand.shape[-1]))
+  return picked.pad((0, w - int(picked.shape[-1])), value=-1).cat(cand.pad((0, w - int(cand.shape[-1])), value=-1), dim=1).contiguous()
+
+def indexer_topk(iq:Tensor, index_k:Tensor, w_proj:Tensor, pos:int|UOp, *, ratio:int, k_sel:int,
+                 prev_mask:Tensor|None=None, cand_top_k:int=0, cand_bs:int=0, produce_cand:bool=False) -> Tensor|None:
+  if (tgt := amd_target(iq.device)) is None or tgt[0] != 9 or iq.uop.axis is not None or index_k.uop.axis is not None: return None
+  B, T, H, D = int(iq.shape[0]), iq.shape[1], int(iq.shape[2]), int(iq.shape[3])
+  T_pad, P_idx = int(iq.max_shape[1]), int(index_k.shape[1])
+  if not (1 <= B <= 64 and 1 <= T_pad <= 4096 and B * T_pad <= 65536 and 16 < P_idx <= (1 << 20)
+          and 16 <= H <= 128 and H % 16 == 0 and 16 <= D <= 512 and D % 16 == 0
+          and 1 <= ratio <= 128 and 1 <= k_sel <= 4096
+          and (cand_top_k == 0 or (1 <= cand_top_k <= 4096 and 1 <= cand_bs <= 128))): return None
+  if prev_mask is not None and prev_mask.dtype != dtypes.int32: return None
+  cand_idx = (prev_mask[:, 1:, :, :cand_top_k] if not produce_cand and cand_top_k > 0 and prev_mask is not None
+              and int(prev_mask.shape[1]) == 2 else None)
+  ik_in = index_k if index_k.dtype == dtypes.half and index_k.uop.has_buffer_identity(after_ok=True) else index_k.half().contiguous()
+  uc = int(cand_idx is not None)
+  cbs = cand_bs if uc else 1
+  if cand_idx is not None: c_pad = (cs := cand_idx.squeeze(1)).pad_to(cs.max_shape, value=-1).contiguous()
+  else: c_pad = Tensor.zeros(B, T_pad, 1, dtype=dtypes.int32, device=iq.device)
+  K_c, N_out = int(c_pad.shape[-1]), (int(c_pad.shape[-1]) * cbs if uc else P_idx)
+  vt = T if isinstance(T, UOp) else T_pad
+  iq_in, wp_in = iq.pad_to(iq.max_shape).half().contiguous(), w_proj.pad_to(w_proj.max_shape).float().contiguous()
+  sc_k = _run_kernel("cdna_indexer_score", (B, T_pad, N_out), iq.device, iq_in, ik_in, wp_in, c_pad, pos, vt,
+                     B=B, T=T_pad, P=P_idx, H=H, D=D, ratio=ratio, N_out=N_out, K_c=K_c, use_cand=uc, cand_bs=cbs)
+  if sc_k is None: return None
+  p_idx = _run_kernel("amd_indexer_topk", (B * T_pad, k_sel), iq.device, sc_k.reshape(B * T_pad, N_out),
+                      N_out, dtype=dtypes.int32, rows=B * T_pad, N=N_out, k=k_sel, arch=9)
+  if p_idx is None: return None
+  if cand_idx is not None:
+    j = p_idx.reshape(B, T_pad, k_sel)
+    blk = c_pad.gather(-1, (j // cbs).clamp(min_=0))
+    picked = (j >= 0).where(blk * cbs + (j % cbs), -1).unsqueeze(1)[:, :, :T, :]
+    return _pack_cdna_mask(picked, cand_idx)
+  picked = p_idx.reshape(B, 1, T_pad, k_sel)[:, :, :T, :]
+  if produce_cand and cand_top_k > 0 and (n_blks := ceildiv(P_idx, cand_bs)) > cand_top_k:
+    blocks = sc_k.pad((0, -P_idx % cand_bs), value=-math.inf).reshape(B, T_pad, n_blks, cand_bs).max(-1)
+    q_pos = Tensor(pos) + Tensor.arange(T_pad).reshape(1, T_pad, 1)
+    blocks = (Tensor.arange(n_blks) == ((q_pos + 1) // ratio - 1) // cand_bs).where(math.inf, blocks)
+    c_idx = _run_kernel("amd_indexer_topk", (B * T_pad, cand_top_k), iq.device, blocks.reshape(B * T_pad, n_blks).contiguous(),
+                        n_blks, dtype=dtypes.int32, rows=B * T_pad, N=n_blks, k=cand_top_k, arch=9)
+    if c_idx is not None: return _pack_cdna_mask(picked, c_idx.reshape(B, 1, T_pad, cand_top_k)[:, :, :T, :])
+  return picked.contiguous()

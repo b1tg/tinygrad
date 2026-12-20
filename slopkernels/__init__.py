@@ -375,8 +375,10 @@ def _b_loop_ctrl() -> UOp:
   return UOp.sink(ku.call(p_out, p_h, p_m, z.after(kd.call(z, p_h, p_m, p_wd)), p_wf, p_wg))
 
 def _b_indexer_topk() -> UOp:
-  rows, N, k, dpp = _t("rows", 1, 65536), _t("N", 1, 1 << 20), _t("k", 1, 4096), _t("arch", 9, 12) >= 11
-  return _amd._indexer_topk_kernel(_p(0, (rows, k), "i32"), _p(1, (rows, N), "f32"), _v(2, "n_cols"), k_out=k, dpp=dpp)
+  rows, N, k, arch = _t("rows", 1, 65536), _t("N", 1, 1 << 20), _t("k", 1, 4096), _t("arch", 9, 12)
+  args = (_p(0, (rows, k), "i32"), _p(1, (rows, N), "f32"), _v(2, "n_cols"))
+  return UOp(Ops.WHERE, src=(arch.eq(9), _amd._cdna_indexer_topk_kernel(*args, k_out=k),
+                             _amd._indexer_topk_kernel(*args, k_out=k, dpp=arch >= 11)))
 
 def _b_cdna_comp_attn() -> UOp:
   B, H, T, D = _t("B", 1, 64), _t("H", 16, 256), _t("T", 1, 4096), _t("D", 64, 1024)
@@ -397,6 +399,16 @@ def _b_cdna_comp_attn() -> UOp:
                                               start_pos=_v(4, "start_pos"), C=C, rope_dim=rope_dim)
   cp = k_part.call(partial, stats, p_q, p_kw, p_kp, p_idx, p_sink, p_frq, pos)
   return UOp(Ops.WHERE, src=((D <= 512) & C.eq(1), k_dir, UOp.sink(k_comb.call(p_out, partial.after(cp), stats.after(cp), p_frq, pos))))
+
+def _b_cdna_indexer_score() -> UOp:
+  B, T, P, H, D, ratio = _t("B", 1, 64), _t("T", 1, 4096), _t("P", 1, 1 << 20), _t("H", 16, 128), _t("D", 16, 512), _t("ratio", 1, 128)
+  N_out, K_c, uc, cbs = _t("N_out", 1, 1 << 20), _t("K_c", 1, 4096), _t("use_cand", 0, 1), _t("cand_bs", 1, 128)
+  p_o, p_iq, p_k, p_w, p_c = (_p(0, (B, T, N_out), "f32"), _p(1, (B, T, H, D), "f16"), _p(2, (B, P, D), "f16"),
+                              _p(3, (B, T, H), "f32"), _p(4, (B, T, K_c), "i32"))
+  sp, vtok = _v(5, "start_pos"), _v(6, "valid_tokens")
+  k_base = _amd._cdna_indexer_score_kernel(p_o, p_iq, p_k, p_w, p_c, start_pos=sp, ratio=ratio, use_cand=uc, cand_bs=cbs)
+  k_tiled = _amd._cdna_indexer_score_tiled_kernel(p_o, p_iq, p_k, p_w, start_pos=sp, ratio=ratio, vtok=vtok)
+  return UOp(Ops.WHERE, src=(uc.eq(0) & (T >= 16) & (T % 16).eq(0) & (P >= 16) & (D <= 384) & N_out.eq(P), k_tiled, k_base))
 
 def _b_cdna_dense_gemm() -> UOp:
   M, N, K = _t("M", 16, 65536), _t("N", 1, 1 << 20), _t("K", 16, 1 << 20)
@@ -434,6 +446,7 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "amd_loop_ctrl": _b_loop_ctrl,
   "amd_indexer_topk": _b_indexer_topk,
   "cdna_compressed_attn": _b_cdna_comp_attn,
+  "cdna_indexer_score": _b_cdna_indexer_score,
   "cdna_dense_f16_gemm": _b_cdna_dense_gemm,
   "cdna_gemm_fp8": _b_cdna_gemm_fp8,
 }

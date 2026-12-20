@@ -26,7 +26,14 @@ def fp8_matmul(x:Tensor, weight:Tensor, scale:Tensor, block_size:tuple[int, int]
   return (partials * x_scale * scale.transpose(-1, -2).repeat_interleave(block_n, -1)[..., None, :n]).sum(-3).cast(x.dtype)
 
 def _default_chunk_size(c:TransformerConfig, dev:str|tuple[str, ...]|None) -> int:
-  if (t := ops.amd_target(dev)) is None or t[0] not in (11, 12) or c.max_context < 512 or c.head_dim % 64 or not 64 <= c.head_dim <= 512: return 32
+  if (t := ops.amd_target(dev)) is None: return 32
+  if t[0] == 9:
+    h_local = c.n_heads // (len(dev) if isinstance(dev, tuple) else 1)
+    if (not c.compress_ratios or not 64 <= c.head_dim <= 512 or c.head_dim % 64 or not 16 <= h_local <= 256 or h_local % 16
+        or not 1 <= c.sliding_window <= 4096 or c.rope_dim > min(c.head_dim, 256) or c.rope_dim % 4): return 32
+    if c.max_context >= 4096: return 2048
+    return 1024 if c.max_context >= 1024 else 32
+  if t[0] not in (11, 12) or c.max_context < 512 or c.head_dim % 64 or not 64 <= c.head_dim <= 512: return 32
   if (ssm := c.ssm) is not None and ((isinstance(dev, tuple) and ssm.kda) or ssm.state_size % 32
       or not 32 <= ssm.state_size <= 256 or (ssm.inner_size // ssm.time_step_rank) % 4): return 32
   if c.rel_attn is not None: return 256 if c.max_context % 64 == 0 and c.n_heads // c.n_kv_heads <= 8 else 32
@@ -839,7 +846,7 @@ class PLELayer:
 
 class Indexer:
   def __init__(self, config:TransformerConfig, compressor:Compressor|None=None):
-    self.idx, self.max_context = (idx:=unwrap(config.indexer)), config.max_context
+    self.idx, self.max_context, self.cand_cfg = (idx:=unwrap(config.indexer)), config.max_context, config.indexer_candidates
     self.attn_q_b = Linear(config.q_lora_rank or config.dim, idx.n_heads * idx.head_dim, bias=False)
     if compressor is not None: self.compressor = compressor
     elif not config.compress_ratios:
@@ -868,6 +875,12 @@ class Indexer:
       if not (idx.qsa or index_k is not None):
         k = apply_rope(k[..., :idx.rope_dim].unsqueeze(1), rot, idx.rope_interleave).squeeze(1).cat(k[..., idx.rope_dim:], dim=-1)
       iq = apply_rope(iq.transpose(1, 2), rot, idx.rope_interleave, index_k is not None).transpose(1, 2)
+    w_proj = None if (idx.msa or idx.qsa) else self.proj(x) * (idx.n_heads * idx.head_dim)**-0.5
+    if index_k is not None and w_proj is not None and len(start_pos) == 1:
+      cand_cfg = idx.candidates or self.cand_cfg
+      if (ret := ops.indexer_topk(iq, index_k, w_proj, start_pos[0], ratio=idx.kpool, k_sel=idx.top_k // idx.kpool, prev_mask=idx_mask,
+                                  cand_top_k=cand_cfg.top_k_blocks if cand_cfg else 0, cand_bs=cand_cfg.block_size if cand_cfg else 0,
+                                  produce_cand=idx.candidates is not None)) is not None: return ret
     if hasattr(self, "compressor_gate"):
       # cache an indexer key and a pooling gate per token, a pool's key is the gate softmax weighted sum of its keys
       kg = k.stack(self.compressor_gate(x), dim=2)  # (B, T, kpool, 2, D)
@@ -881,13 +894,17 @@ class Indexer:
     scores = iq @ k.transpose(-1, -2).unsqueeze(1)
     if idx.msa:   scores = scores.reshape(B, T, idx.n_heads, scores.shape[-1] // idx.kpool, idx.kpool).max(-1).transpose(1, 2)
     elif idx.qsa: scores = (scores.relu() * idx.head_dim**-0.5).sum(2).unsqueeze(1)
-    else:         scores = (scores.relu() * (self.proj(x) * (idx.n_heads * idx.head_dim)**-0.5).unsqueeze(-1)).sum(2).unsqueeze(1)
+    else:         scores = (scores.relu() * unwrap(w_proj).unsqueeze(-1)).sum(2).unsqueeze(1)
     # the query sees the top_k/kpool best complete pools and the tokens of its own pool while incomplete (the tail)
     q_pos = Tensor.stack(*(Tensor(p) for p in start_pos)).reshape(-1, 1, 1, 1) + Tensor.arange(T).reshape(1, 1, T, 1)
     k_pos = Tensor.arange(S)
     scores = ((Tensor.arange(scores.shape[-1]) + 1) * idx.kpool <= q_pos + 1).where(scores, -math.inf)
     if index_k is not None:
       cand = idx_mask[:, 1:] if idx_mask is not None and idx_mask.shape[1] == 2 else None
+      if cand is not None and cand.dtype == dtypes.int32:
+        assert self.cand_cfg is not None, "int32 candidate mask requires indexer_candidates"
+        bs, n_sc = self.cand_cfg.block_size, scores.shape[-1]
+        cand = _idx_to_mask(cand[..., :self.cand_cfg.top_k_blocks], ceildiv(int(n_sc), bs)).repeat_interleave(bs, dim=-1)[..., :n_sc]
       if cand is not None: scores = cand.where(scores, -math.inf)
       if (cand is None and (idx.candidates is None or ceildiv(int(scores.shape[-1]), idx.candidates.block_size) <= idx.candidates.top_k_blocks)
           and (t := ops.amd_target(scores.device)) is not None and t[0] == 9 and scores.max_shape[-2] == 1
@@ -1038,7 +1055,11 @@ class CompressedAttentionBlock(FFNBlock):
     (pools, index_k), q_a, mask = self._pools(x, start_pos), self.attn_q_a_norm(self.attn_q_a(x)), None if self.kv_source is None else idx_mask
     if (ix:=self.indexer) is not None and self.config.max_context > ix.idx.top_k:
       mask = ix(x, q_a, start_pos, self.freqs_cis, index_k, idx_mask)
-    return self._attention(x, start_pos, None if mask is None else mask[:, :1], pools, q_a), (
+    src_ix = self.indexer or (self.kv_source.indexer if self.kv_source is not None else None)
+    attn_m = None if mask is None else mask[:, :1]
+    if attn_m is not None and mask is not None and mask.dtype == dtypes.int32 and mask.shape[1] == 2 and src_ix is not None:
+      attn_m = attn_m[..., :src_ix.idx.top_k // src_ix.idx.kpool]
+    return self._attention(x, start_pos, attn_m, pools, q_a), (
       mask.clone() if self.indexer is not None and mask is not None and mask.dtype == dtypes.int32 else mask)
 
   def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None, pools:Tensor|None=None, q_a:Tensor|None=None) -> Tensor:

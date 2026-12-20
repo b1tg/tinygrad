@@ -725,7 +725,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     y_t, m_t = _attend_fn(blk, x1)
     self.assertEqual((m_t.dtype, m_t.shape), (dtypes.int32, (1, 1, 1, 8)))
     y_t.schedule_linear()  # verifies @function(precompile=True) + mask.clone() (no sibling AFTERs)
-    self.assertEqual(blk._attend(Tensor.zeros(1, 8, 64, device=dev), (8,), None)[1].dtype, dtypes.bool)
+    self.assertEqual(blk._attend(Tensor.zeros(1, 8, 64, device=dev), (8,), None)[1].dtype, dtypes.int32)
 
   def test_exact_cdna_compressed_attn_prefill(self):
     _, tgt = self._require_amd()
@@ -849,6 +849,62 @@ class TestSlopKernelsUIR(unittest.TestCase):
     for bad_w in (w_q40, (w_f32 + 1.0).cast(dtypes.half), w_mis):
       self.assertIsNone(llm_ops.linear_dense(bad_w, x1_t))
       self.assertIsNone(llm_ops.linear_dense(bad_w, Tensor.empty(16, 256, dtype=dtypes.float32).realize()))
+
+  def test_exact_cdna_indexer_score(self):
+    dev, tgt = self._require_amd()
+    if tgt[0] != 9: self.skipTest("CDNA only")
+    rng, B, P, H, D, ratio, pos = np.random.default_rng(71), 1, 80, 16, 16, 2, 48
+    k_np = rng.normal(0, 0.3, (B, P, D)).astype(np.float16)
+    iq_np, w_np = rng.normal(0, 0.3, (B, 16, H, D)).astype(np.float16), rng.normal(0, 0.3, (B, 16, H)).astype(np.float32)
+    k_t, iq1_t, w1_t = _rt(k_np), _rt(iq_np[:, :1]), _rt(w_np[:, :1])
+    sc16 = _krun("cdna_indexer_score", (B, 16, P), dev, _rt(iq_np), k_t, _rt(w_np), Tensor.zeros(B, 16, 1, dtype=dtypes.int32).realize(),
+                 UOp.const(pos), UOp.const(16), B=B, T=16, P=P, H=H, D=D, ratio=ratio, N_out=P, K_c=1, use_cand=0, cand_bs=1)
+    self.assertIn("cdna_indexer_score_tiled", {u.arg.name for u in sc16.uop.toposort(enter_calls=True) if u.op is Ops.SINK and u.arg})
+    sc_ref = (np.maximum(np.einsum("bthd,bpd->bthp", iq_np.astype(np.float32), k_np.astype(np.float32)), 0.0) * w_np[..., None]).sum(2)
+    sc16_np = sc16.numpy()
+    for ti in range(16):
+      live = (pos + ti + 1) // ratio
+      _close(sc16_np[0, ti, :live], sc_ref[0, ti, :live], 2e-2, 2e-2)
+      self.assertTrue(np.all(np.isneginf(sc16_np[0, ti, live:])))
+    # Base score with use_cand=1 block gather (cand_bs=10 spanning 3 blocks, and cand_bs=16 with -1 blocks)
+    cand = _rt(np.array([[[-1, -1, 1, -1]]], dtype=np.int32))
+    sc_c = _krun("cdna_indexer_score", (B, 1, 40), dev, iq1_t, k_t, w1_t, cand, UOp.const(pos), UOp.const(1),
+                 B=B, T=1, P=P, H=H, D=D, ratio=ratio, N_out=40, K_c=4, use_cand=1, cand_bs=10).numpy()[0, 0]
+    _close(sc_c[20:30], sc_ref[0, 0, 10:20], 2e-2, 2e-2)
+    self.assertTrue(np.all(np.isneginf(sc_c[:20])) and np.all(np.isneginf(sc_c[30:])))
+    sc_c16 = _krun("cdna_indexer_score", (B, 1, 64), dev, iq1_t, k_t, w1_t, cand, UOp.const(pos), UOp.const(1),
+                   B=B, T=1, P=P, H=H, D=D, ratio=ratio, N_out=64, K_c=4, use_cand=1, cand_bs=16).numpy()[0, 0]
+    _close(sc_c16[32:40], sc_ref[0, 0, 16:24], 2e-2, 2e-2)
+    self.assertTrue(np.all(np.isneginf(sc_c16[:32])) and np.all(np.isneginf(sc_c16[40:])))
+
+  def test_exact_cdna_indexer_topk(self):
+    _, tgt = self._require_amd()
+    if tgt[0] != 9: self.skipTest("CDNA only")
+    from tinygrad.llm import ops as llm_ops
+    rng, B, P, H, D, ratio, k_sel, pos = np.random.default_rng(73), 1, 32, 16, 16, 2, 4, 48
+    k_np = rng.normal(0, 0.3, (B, P, D)).astype(np.float16)
+    iq_np, w_np = rng.normal(0, 0.3, (B, 1, H, D)).astype(np.float16), rng.normal(0, 0.3, (B, 1, H)).astype(np.float32)
+    iq_t, k_t, w_t = _rt(iq_np), _rt(k_np), _rt(w_np)
+    m0 = llm_ops.indexer_topk(iq_t, k_t, w_t, pos, ratio=ratio, k_sel=k_sel, cand_top_k=2, cand_bs=8, produce_cand=True)
+    assert m0 is not None
+    m1 = llm_ops.indexer_topk(iq_t, k_t, w_t, pos, ratio=ratio, k_sel=k_sel, prev_mask=m0, cand_top_k=2, cand_bs=8)
+    assert m1 is not None
+    m0_np, m1_np = m0.numpy(), m1.numpy()
+    sc_ref = (np.maximum(np.einsum("bthd,bpd->bthp", iq_np.astype(np.float32), k_np.astype(np.float32)), 0.0) * w_np[..., None]).sum(2)[0, 0]
+    sc_row = np.where(np.arange(P) < (pos + 1) // ratio, sc_ref, -np.inf)
+    self.assertEqual(set(m0_np[0, 0, 0].tolist()), set(np.argsort(-sc_row, kind="stable")[:k_sel].tolist()))
+    self.assertTrue(set(m1_np[0, 0, 0].tolist()).issubset({int(b) * 8 + j for b in m0_np[0, 1, 0, :2] if b >= 0 for j in range(8)}))
+
+  def test_exact_cdna_topk_tiebreak(self):
+    _, tgt = self._require_amd()
+    if tgt[0] != 9: self.skipTest("CDNA only")
+    from tinygrad.llm import ops as llm_ops
+    ties = np.full((1, 1050), -np.inf, dtype=np.float32)
+    ties[0, [5, 17, 64, 1025, 1040]] = 1.0
+    ties[0, 999] = 2.0
+    got_tie = llm_ops.topk_indices(_rt(ties), 4)
+    assert got_tie is not None
+    self.assertEqual(set(got_tie.numpy()[0].tolist()), {999, 5, 17, 64})
 
 if __name__ == "__main__":
   unittest.main()
