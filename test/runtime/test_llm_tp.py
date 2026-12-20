@@ -3,7 +3,7 @@ import numpy as np
 from gguf import GGUFWriter, GGMLQuantizationType as Q, GGML_QUANT_SIZES
 from tinygrad import Device, Tensor, Variable, nn
 from tinygrad.helpers import DEV
-from tinygrad.llm.model import Transformer, TransformerConfig, SSMConfig, Linear, ExpertWeights, amd_custom_kernels_supported
+from tinygrad.llm.model import Transformer, TransformerConfig, DFlashConfig, SSMConfig, Linear, ExpertWeights, amd_custom_kernels_supported
 from tinygrad.llm.gguf import gguf_load, gguf_parse, gguf_shard, ggml_data_to_tensor
 from test.helpers import needs_devices
 
@@ -210,5 +210,64 @@ class TestTensorParallel(unittest.TestCase):
       # the kv cache is sharded on its heads, the gated deltanet is copied to every device
       self.assertEqual(parallel.blk[1].cache_kv.uop.axis, 2)
       for t in (parallel.blk[0].attn_qkv.weight, parallel.blk[0].recurrent_state): self.assertEqual((t.device, t.uop.axis), (DEVICES, None))
+
+  @unittest.skipIf(DEV.interface.startswith("MOCK"), "too heavy for mock GPUs")
+  def test_dflash(self):
+    # GGUF loading, shard_map, head_count_kv % shard guard, n_draft defaults + n_draft=1, and sharded spec_step for DFlash2 & DSpark.
+    rng = np.random.default_rng(7)
+    base = dict(num_blocks=1, dim=4, hidden_dim=4, n_heads=2, n_kv_heads=2, norm_eps=1e-5, vocab_size=8,
+                head_dim=2, v_head_dim=2, rope_theta=10000.0, rope_dim=2, max_context=8, qk_norm=2)
+    df_cfg = DFlashConfig(TransformerConfig(**base), (0, 1), 3, n_draft=2, mask_token_id=7,
+                          conv_kernel=2, conv_group_size=2, selector_rank=2, selector_top_k=3)
+    sp_cfg = DFlashConfig(TransformerConfig(**base), (0, 1), 4, markov_rank=2, n_draft=3)
+    with tempfile.TemporaryDirectory() as folder:
+      tpath, dpath, spath = pathlib.Path(folder)/'t.gguf', pathlib.Path(folder)/'d.gguf', pathlib.Path(folder)/'s.gguf'
+      tw = GGUFWriter(tpath, 'llama')
+      for k, v in {'context_length':8, 'embedding_length':4, 'feed_forward_length':4, 'block_count':1,
+                   'attention.head_count':2, 'attention.head_count_kv':2, 'attention.key_length':2, 'rope.dimension_count':2}.items():
+        tw.add_uint32('llama.'+k, v)
+      tw.add_float32('llama.rope.freq_base', 10000.0)
+      tw.add_float32('llama.attention.layer_norm_rms_epsilon', 1e-5)
+      tw.add_array('tokenizer.ggml.tokens', [str(i) for i in range(8)])
+      for name, w in nn.state.get_state_dict(Transformer(TransformerConfig(**base))).items():
+        tw.add_tensor(name, (rng.normal(1, 0.1, w.shape) if 'norm' in name else rng.normal(0, 0.3, w.shape)).astype(np.float32))
+      write_gguf(tw)
+      for path, dcfg, extra in (
+        (dpath, df_cfg, {'block_size':3, 'conv_kernel_size':2, 'conv_group_size':2, 'selector_rank':2, 'selector_top_k':3}),
+        (spath, sp_cfg, {'block_size':4})):
+        dw = GGUFWriter(path, 'dflash')
+        for k, v in ({'block_count':1, 'feed_forward_length':4, 'attention.head_count':2, 'attention.head_count_kv':2,
+                      'attention.key_length':2, 'rope.dimension_count':2} | extra).items(): dw.add_uint32('dflash.'+k, v)
+        dw.add_float32('dflash.rope.freq_base', 10000.0)
+        dw.add_float32('dflash.attention.layer_norm_rms_epsilon', 1e-5)
+        dw.add_array('dflash.target_layers', [0, 1])
+        if dcfg.mask_token_id is not None: dw.add_uint32('tokenizer.ggml.mask_token_id', dcfg.mask_token_id)
+        for name, w in nn.state.get_state_dict(Transformer(TransformerConfig(**base, dflash=dcfg))).items():
+          if not name.startswith('dflash.'): continue
+          dw.add_tensor(name.removeprefix('dflash.'),
+                        (rng.normal(1, 0.1, w.shape) if 'norm' in name else rng.normal(0, 0.3, w.shape)).astype(np.float32))
+        write_gguf(dw)
+      with self.assertRaises(AssertionError): Transformer.from_gguf(tpath, 8, shard=4, draft=dpath)
+      temp = Tensor([0.0]).realize()
+      p_df = Transformer.from_gguf(tpath, 8, realize=True, shard=2, draft=dpath)[0]
+      self.assertEqual((p_df.config.dflash.n_draft, p_df.config.dflash.mask_token_id, p_df.config.dflash.conv_group_size), (2, 7, 2))
+      b = p_df.dflash.blk[0]
+      self.assertEqual([w.weight.uop.axis for w in (b.attn_q, b.attn_output, b.ffn_gate, b.ffn_down)], [0, 1, 0, 1])
+      for t in (b.attn_conv_proj.weight, p_df.dflash.fc.weight, p_df.dflash.selector_predecessor.weight):
+        self.assertEqual((t.device, t.uop.axis), (DEVICES, None))
+      # Greedy outputs from the unsharded model with these seeded weights
+      self.assertEqual(p_df.forward(Tensor([[1, 2]]).realize(), temp, 0).item(), 7)
+      self.assertEqual(b.cache_kv.uop.axis, 2)
+      np.testing.assert_array_equal(p_df._spec_step(Variable('a', 0, 7).bind(7), Variable('p', 1, 5).bind(2), temp).numpy(), [[6, 1, 0, 0]])
+      p_df1 = Transformer.from_gguf(tpath, 8, realize=True, draft=dpath, n_draft=1)[0]
+      Tensor.realize(*p_df1.dflash.cache_ctx([Tensor.ones(1, 2, 4), Tensor.ones(1, 2, 4)], (0,)))
+      dt1, dp1 = p_df1.dflash(Variable('a', 0, 7).bind(7), Variable('p', 1, 5).bind(2), temp, p_df1.token_embd, p_df1.output)
+      Tensor.realize(dt1, dp1)
+      self.assertEqual((dt1.shape, dp1.shape, int(dt1.numpy()[0, 0])), ((1, 2), (1, 1, 8), 7))
+      p_sp = Transformer.from_gguf(tpath, 8, realize=True, shard=2, draft=spath)[0]
+      self.assertEqual((p_sp.config.dflash.n_draft, p_sp.dflash.blk[0].attn_k_ctx.weight.uop.axis, p_sp.dflash.blk[0].attn_v_ctx.weight.uop.axis),
+                       (3, 0, 0))
+      self.assertEqual(p_sp.forward(Tensor([[1, 2]]).realize(), temp, 0).item(), 7)
+      np.testing.assert_array_equal(p_sp._spec_step(Variable('a', 0, 7).bind(7), Variable('p', 1, 5).bind(2), temp).numpy(), [[6, 0, 0, 1, 0]])
 
 if __name__ == '__main__': unittest.main()

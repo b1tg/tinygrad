@@ -649,9 +649,10 @@ class TestDSpark(unittest.TestCase):
     base = dict(num_blocks=1, dim=2, hidden_dim=1, n_heads=1, n_kv_heads=1, norm_eps=1e-5, vocab_size=3, padded_vocab_size=4,
                 head_dim=2, rope_theta=10000.0, rope_dim=2, v_head_dim=2, max_context=4, qk_norm=2, logit_scale=0.5, logit_softcap=4.0)
     dcfg = DFlashConfig(TransformerConfig(**base), target_layers=(0, 1), block_size=4, n_draft=2, mask_token_id=2,
-                        conv_kernel=2, conv_group=1, selector_rank=1, selector_top_k=2)
+                        conv_kernel=2, conv_group_size=2, selector_rank=1, selector_top_k=2)
     df = DFlash(TransformerConfig(**base, dflash=dcfg))
     blk = df.blk[0]
+    self.assertEqual(blk.attn_conv_proj.weight.shape, (4, 2))
     blk.attn_q.weight = blk.attn_k.weight = Tensor.zeros(2, 2)
     blk.attn_v.weight = blk.attn_output.weight = Tensor.eye(2)
     blk.attn_conv_proj.weight = blk.ffn_conv_proj.weight = Tensor.ones(4, 2)
@@ -666,13 +667,11 @@ class TestDSpark(unittest.TestCase):
     emb.weight = Tensor([[1., 1.], [1., 1.], [1., 1.], [0., 0.]])
     out.weight = Tensor([[0.5, 0.5], [1.0, 1.0], [0.0, 0.0], [50.0, 50.0]])  # slot 3 is padded and must be masked
     Tensor.realize(*df.cache_ctx([Tensor([[[1., 1.]]]), Tensor([[[1., 1.]]])], (0,)))
-    a, p, t0, t1 = UOp.const(1, dtypes.int32), UOp.const(1, dtypes.int32), Tensor([0.0]).realize(), Tensor([1.0]).realize()
-    # unary argmax is [1, 1], but selector flips pos 0 to 0 via P[1]=2, S=[2, -2], then P[0]=0 leaves pos 1 at 1
-    np.testing.assert_array_equal(df(a, p, t0, emb, out)[0].numpy()[0], [1, 0, 1])
-    toks_s, probs_s = df(a, p, t1, emb, out)
+    toks_s, probs_s = df(UOp.const(1, dtypes.int32), UOp.const(1, dtypes.int32), Tensor([1.0]).realize(), emb, out)
     Tensor.realize(toks_s, probs_s)
     ps, ts = probs_s.numpy()[0], toks_s.numpy()[0]
-    self.assertTrue(np.all(ts < 3))
+    # unary argmax is [1, 1], but selector flips pos 0 mass to 0 (>0.99) via P[1]=2, S=[2, -2], while masking padded slot 3 & non-topK slot 2
+    self.assertTrue(np.all(ts < 3) and ps[0, 0] > 0.99)
     np.testing.assert_allclose(ps.sum(-1), 1.0, rtol=1e-5, atol=1e-5)
     np.testing.assert_array_equal(ps[:, 2:], 0.0)
     # exact conditional softmax for sampled trajectory (h_norm is [1, 1] at both mask positions so unary=[1, 2], h_sel=2)
@@ -681,35 +680,6 @@ class TestDSpark(unittest.TestCase):
       sc = np.tanh((np.array([1.0, 2.0]) + P[prev] * 2.0 * np.array(S)) * 0.5 / 4.0) * 4.0
       p_exp = np.exp(sc - sc.max())
       np.testing.assert_allclose(ps[i, :2], p_exp / p_exp.sum(), rtol=1e-4, atol=1e-4)
-
-  def test_dflash2_shard2(self):
-    devs = ("CPU", "CPU:1")
-    base = dict(num_blocks=1, dim=2, hidden_dim=2, n_heads=2, n_kv_heads=2, norm_eps=1e-5, vocab_size=4, padded_vocab_size=4,
-                head_dim=2, rope_theta=10000.0, rope_dim=2, v_head_dim=2, max_context=4, qk_norm=2, logit_scale=0.5, logit_softcap=4.0)
-    dcfg = DFlashConfig(TransformerConfig(**base), target_layers=(0, 1), block_size=4, n_draft=2, mask_token_id=2,
-                        conv_kernel=2, conv_group=1, selector_rank=1, selector_top_k=2)
-    df = DFlash(TransformerConfig(**base, dflash=dcfg))
-    blk = df.blk[0]
-    for p in nn.state.get_parameters(df): p.to_(devs)
-    blk.attn_q.weight = blk.attn_k.weight = Tensor.zeros(4, 2).shard(devs, axis=0)
-    blk.attn_v.weight = Tensor([[1., 0.], [0., 1.], [1., 0.], [0., 1.]]).shard(devs, axis=0)
-    blk.attn_output.weight = Tensor([[0.5, 0., 0.5, 0.], [0., 0.5, 0., 0.5]]).shard(devs, axis=1)
-    blk.attn_conv_proj.weight = blk.ffn_conv_proj.weight = Tensor.ones(4, 2, device=devs)
-    blk.attn_conv_base = blk.ffn_conv_base = Tensor([[[1., 1.], [0.5, 0.5]], [[1., 1.], [0., 0.]]], device=devs)
-    blk.ffn_gate.weight = blk.ffn_up.weight = Tensor.ones(2, 2).shard(devs, axis=0)
-    blk.ffn_down.weight = Tensor.ones(2, 2).shard(devs, axis=1)
-    df.fc.weight = Tensor([[1., 0., 0., 1.], [0., 1., 1., 0.]], device=devs)
-    df.selector_hidden.weight = Tensor([[1., 1.]], device=devs)
-    df.selector_predecessor.weight = Tensor([[0.], [2.], [3.], [0.]], device=devs)
-    df.selector_successor.weight = Tensor([[2.], [-2.], [0.], [0.]], device=devs)
-    emb, out = nn.Embedding(4, 2), nn.Linear(2, 4, bias=False)
-    emb.weight = Tensor([[1., 1.], [1., 1.], [1., 1.], [0., 0.]]).shard(devs, axis=0)
-    out.weight = Tensor([[0.5, 0.5], [1.0, 1.0], [0.0, 0.0], [-1.0, -1.0]]).shard(devs, axis=0)
-    Tensor.realize(*df.cache_ctx([Tensor([[[1., 1.]]], device=devs), Tensor([[[1., 1.]]], device=devs)], (0,)))
-    dt, dp = df(UOp.const(1, dtypes.int32), UOp.const(1, dtypes.int32), Tensor([0.0], device="CPU").realize(), emb, out)
-    Tensor.realize(dt, dp)
-    self.assertEqual((dt.device, dp.device), ("CPU", "CPU"))
-    np.testing.assert_array_equal(dt.numpy()[0], [1, 0, 1])
 
 if __name__ == '__main__':
   unittest.main()

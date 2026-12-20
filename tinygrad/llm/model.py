@@ -329,7 +329,7 @@ class DFlashConfig:
   n_draft: int = 3
   mask_token_id: int|None = None
   conv_kernel: int = 0
-  conv_group: int = 0
+  conv_group_size: int = 0
   selector_rank: int = 0
   selector_top_k: int = 0
 
@@ -693,7 +693,7 @@ def _dconv(x:Tensor, delta:Tensor, base:Tensor) -> Tensor:
   return functools.reduce(lambda a, b: a + b, (xp[:, K - 1 - k : K - 1 - k + T] * w[:, :, k] for k in range(K)))
 
 class DFlashBlock(TransformerBlock):
-  def __init__(self, config:TransformerConfig, n_targets:int=0, conv_kernel:int=0, conv_group:int=0):
+  def __init__(self, config:TransformerConfig, n_targets:int=0, conv_kernel:int=0, conv_group_size:int=0):
     super().__init__(replace(config, causal=False))
     if n_targets:
       self.ctx_norm, self.attn_k_ctx_norm = nn.RMSNorm(config.dim, config.norm_eps), nn.RMSNorm(config.head_dim, config.norm_eps)
@@ -701,7 +701,7 @@ class DFlashBlock(TransformerBlock):
       self.ctx_mix = {"weight": Tensor.zeros(n_targets)}
     if conv_kernel:
       self.attn_conv_base, self.ffn_conv_base = (Tensor.zeros(2, conv_kernel, config.dim) for _ in range(2))
-      self.attn_conv_proj, self.ffn_conv_proj = (Linear(config.dim, 2*conv_kernel*(config.dim // conv_group), bias=False) for _ in range(2))
+      self.attn_conv_proj, self.ffn_conv_proj = (Linear(config.dim, 2*conv_kernel*(config.dim // conv_group_size), bias=False) for _ in range(2))
 
   def _init_state(self, x:Tensor, use_ring:bool=True): super()._init_state(x, use_ring)
 
@@ -735,7 +735,7 @@ class DFlash:
     self.config, self.dflash, cfg = config, dflash, dflash.config
     D, V, swa, n_tgt = cfg.dim, config.vocab_size, cfg.sliding_window_layers, len(dflash.target_layers)
     self.blk = [DFlashBlock(replace(cfg, sliding_window=cfg.sliding_window if not swa or swa[i] else 0),
-                            n_tgt if dflash.markov_rank else 0, dflash.conv_kernel, dflash.conv_group) for i in range(cfg.num_blocks)]
+                            n_tgt if dflash.markov_rank else 0, dflash.conv_kernel, dflash.conv_group_size) for i in range(cfg.num_blocks)]
     self.output_norm = nn.RMSNorm(D, cfg.norm_eps)
     if (R := dflash.markov_rank):
       self.token_embd_norm = nn.RMSNorm(D, cfg.norm_eps)
@@ -767,8 +767,8 @@ class DFlash:
     if self.dflash.markov_rank:
       x = self.token_embd_norm(token_embd(anchor).float()).cat(self.mask_embd["weight"][:self.dflash.n_draft].float(), dim=0).unsqueeze(0)
     else:
-      mask_emb = token_embd(Tensor([unwrap(self.dflash.mask_token_id)], dtype=dtypes.int32, device=wdev)).float()
-      x = token_embd(anchor).float().cat(mask_emb.expand(self.dflash.n_draft, -1), dim=0).unsqueeze(0)
+      e = token_embd(anchor.cat(Tensor(unwrap(self.dflash.mask_token_id), dtype=dtypes.int32, device=wdev).reshape(1), dim=0)).float()
+      x = e[:1].cat(e[1:].expand(self.dflash.n_draft, -1), dim=0).unsqueeze(0)
     for b in self.blk: x = b(x, (anchor_pos,))[0]
     if self.dflash.markov_rank:
       logits = output(h:=self.output_norm(x[:, 1:])).to(dev)
@@ -1542,7 +1542,7 @@ class Transformer:
       if n_draft is None: n_draft = 3 if markov_rank else kv['dflash.block_size'] - 1
       config = replace(config, dflash=DFlashConfig(draft_cfg, tuple(kv['dflash.target_layers']), kv['dflash.block_size'], markov_rank, n_draft,
         mask_token_id=kv.get('dflash.mask_token_id'), conv_kernel=kv.get('dflash.conv_kernel_size', 0),
-        conv_group=kv.get('dflash.conv_group_size', 0), selector_rank=kv.get('dflash.selector_rank', 0),
+        conv_group_size=kv.get('dflash.conv_group_size', 0), selector_rank=kv.get('dflash.selector_rank', 0),
         selector_top_k=kv.get('dflash.selector_top_k', 0)))
     model = Transformer(config)
     for p in (nn.state.get_parameters(model) if shard > 1 else []): p.to_(devices)
