@@ -518,7 +518,8 @@ def _build_benchmark_entries(dev:str, ws:_BenchWorkspace) -> list[tuple[str, int
     is_gemm = groups == 1 and m % 16 == 0 and n % 16 == 0
     if is_gemm:
       mt = 8 if m % 128 == 0 and m >= 256 else 4 if m % 64 == 0 else 2 if m % 32 == 0 else 1
-      kw: dict[str, int | float] = dict(qtype=qtype, m_blks=m // (mt * 16), m_tiles=mt, out_features=n, in_features=k, raw_bytes=raw_bytes)
+      kw: dict[str, int | float] = dict(qtype=qtype, m_blks=m // (mt * 16), m_tiles=mt, out_features=n, in_features=k, raw_bytes=raw_bytes,
+                                        **({"groups": 1, "rmg": 0} if cdna else {}))
       spec = KernelSpec(f"{arch}_gemm_f16", (m, n), (((raw_bytes,), dtypes.uint8), ((m, k), dtypes.float16), ((lut_len,), dtypes.uint32), m),
                         tuple(sorted(kw.items())))
     else:

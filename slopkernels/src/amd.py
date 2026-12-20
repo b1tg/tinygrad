@@ -57,6 +57,11 @@ def warp_reduce(val:UOp, op:Ops=Ops.ADD, full_wave:bool=False, masks:tuple[int, 
     val = _fast_fmax(val, peer) if op is Ops.MAX and val.dtype == dtypes.float32 else val.alu(op, peer)
   return val
 
+def _warp_reduce64(val:UOp, lane:UOp, op:Ops=Ops.ADD) -> UOp:
+  v = warp_reduce(val, op, full_wave=True, dpp=False)
+  peer = _ds_bpermute((lane ^ 32).cast(dtypes.int32) << 2, v, inline=False)
+  return _fast_fmax(v, peer) if op is Ops.MAX and val.dtype == dtypes.float32 else v.alu(op, peer)
+
 def _reg(shape:tuple[int|UOp, ...], value:float, *deps:UOp) -> UOp:
   ret = UOp.alloc(shape, dtypes.float, addrspace=AddrSpace.REG)
   return ret.after((ret.after(*deps) if deps else ret).store(ret.const_like(value)))
@@ -1606,3 +1611,43 @@ def _cdna_compressed_attn_combine(out:UOp, partial:UOp, stats:UOp, freqs:UOp, *,
   ro = _interleaved_rope4([af[j].load() for j in range(4)], freqs, pos.minimum(freqs.shape[0] - 1), d0, D, rope_dim, inv=True)
   return UOp.group(*(out[b, h, (d0 + j).valid(ok_d)].store(ro[j].cast(out.dtype)) for j in range(4))).end(di, lane, gid).sink(
     arg=KernelInfo(name="cdna_comp_attn_comb", opts_to_apply=()))
+
+# ******** CDNA dense fp16 MFMA GEMM ********
+
+@functools.cache
+def _cdna_dense_f16_gemm_kernel(out:UOp, w:UOp, x:UOp, *, M:UOp, N:UOp, K:UOp) -> UOp:
+  m_blks, n_blks, k_tiles = M // 16, (N + 31) // 32, K // 16
+  k_quads = (k_tiles + 3) // 4
+  wk = ((m_blks * n_blks) <= 64).where(8, ((m_blks * n_blks) <= 256).where(4, 2)).minimum(k_quads)
+  k_steps, gid = (k_quads + wk - 1) // wk, UOp.range(m_blks * n_blks, 0, AxisType.GLOBAL)
+  wave_k, lane = UOp.range(wk, 1, AxisType.LOCAL), UOp.range(64, -1, AxisType.WARP)
+  col, lg, mb, nb = lane % 16, lane // 16, gid // n_blks, gid % n_blks
+  mr = mb * 16 + col
+  nrs = [(nb * 32 + nj * 16 + col).minimum(N - 1) for nj in range(2)]
+  nr_oks = [(nb * 32 + nj * 16 + col) < N for nj in range(2)]
+  acc, z_h, z4, ks = _reg((2, 4), 0.0), UOp.const(0.0, dtypes.half), UOp.const((0.0, 0.0, 0.0, 0.0), dtypes.float32), UOp.range(k_steps, 4)
+  kq = wave_k + ks * wk
+  xvs, oks, xm = [], [], UOp.const(0.0, dtypes.float32)
+  for qj in range(4):
+    kb = kq * 4 + qj
+    ok_k, k0 = kb < k_tiles, kb.minimum(k_tiles - 1) * 16 + lg * 4
+    xv = _amd_load(x[mr, k0], 4)
+    xvs.append((xv, k0))
+    oks.append(ok_k)
+    xm = _fast_fmax(xm, ok_k.where(_tree_fmax([xv[j].abs() for j in range(4)]), UOp.const(0.0, dtypes.float32)))
+  sc = _fast_fmax(_warp_reduce64(xm, lane, Ops.MAX) * UOp.const(1.0 / 1024.0, dtypes.float32), UOp.const(1.0, dtypes.float32))
+  inv_sc = sc.reciprocal()
+  a_frags = [UOp.stack(*(oks[qj].where((xvs[qj][0][j] * inv_sc).cast(dtypes.half), z_h) for j in range(4))) for qj in range(4)]
+  cur, upd = acc.after(ks), []
+  for nj in range(2):
+    pv = z4
+    for qj in range(4):
+      wv = _amd_load(w[nrs[nj], xvs[qj][1]], 4)
+      pv = UOp.wmma(a_frags[qj], UOp.stack(*(nr_oks[nj].where(wv[j], z_h) for j in range(4))), pv, *MFMA_ARG)
+    upd.append(acc[nj].store(UOp.stack(*(cur[nj, r].load() + pv[r] * sc for r in range(4)))))
+  af_r = acc.after(UOp.group(*upd).end(ks))
+  red_lds, wk_r = UOp.alloc((wk, 2, 16, 16), dtypes.float32, addrspace=AddrSpace.LOCAL), UOp.range(wk, 5)
+  rr = red_lds.after(UOp.group(*(red_lds[wave_k, nj, lg * 4 + r, col].store(af_r[nj, r].load()) for nj in range(2) for r in range(4))).barrier())
+  return UOp.group(*(out[mb * 16 + lg * 4 + r, nrs[nj].valid(wave_k.eq(0) & nr_oks[nj])].store(
+    rr[wk_r, nj, lg * 4 + r, col].load().reduce(wk_r, arg=(Ops.ADD, 0)).cast(out.dtype)) for nj in range(2) for r in range(4))).end(
+    lane, wave_k, gid).sink(arg=KernelInfo(name="cdna_dense_f16_gemm", opts_to_apply=()))

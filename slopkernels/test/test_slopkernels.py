@@ -106,7 +106,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     slopkernels.get.cache_clear()
     with patch.object(slopkernels, "graph_rewrite", wraps=slopkernels.graph_rewrite) as rewrite: u = slopkernels.get("cdna_gemm_f16")
     self.assertEqual(rewrite.called, CACHELEVEL < 1)
-    assert u is not None and u.op is Ops.SINK and any(x.is_template for x in u.toposort())
+    assert u is not None and u.op in (Ops.SINK, Ops.WHERE) and any(x.is_template for x in u.toposort())
     self.assertIsNone(slopkernels.get("nonexistent_llm_kernel"))
     # Release mode: slopkernels absent -> loaded & executed directly from disk .uir
     has_amd, got_hc = _amd_target() is not None, None
@@ -114,7 +114,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     llm_ops._get_kernel.cache_clear()
     with patch.dict(sys.modules, {"slopkernels": None}):
       u_rel = llm_ops._load_kernel("cdna_gemm_f16")
-      assert u_rel is not None and u_rel.op is Ops.SINK and any(x.is_template for x in u_rel.toposort())
+      assert u_rel is not None and u_rel.op in (Ops.SINK, Ops.WHERE) and any(x.is_template for x in u_rel.toposort())
       self.assertIsNone(llm_ops._load_kernel("nonexistent_llm_kernel"))
       if has_amd:
         rng = np.random.default_rng(7)
@@ -146,7 +146,8 @@ class TestSlopKernelsUIR(unittest.TestCase):
     x1, x16 = rng.standard_normal((2, 1280)).astype(np.float32), rng.standard_normal((16, 1280)).astype(np.float16)
     _close(_qgemv(dev, w_u8, _rt(x1), sel0, g0, qtype=8, tokens=2, out_features=64, in_features=1280, arch=tgt[0]).numpy(), x1 @ w_ref.T, 3e-2)
     _close(_krun(f"{arch}_gemm_f16", (16, 64), dev, w_u8, _rt(x16), g0, UOp.const(16), qtype=8, m_blks=1, m_tiles=1, out_features=64,
-                 in_features=1280, raw_bytes=int(w_u8.numel())).numpy(), x16.astype(np.float32) @ w_ref.T, 2e-2)
+                 in_features=1280, raw_bytes=int(w_u8.numel()), **({"groups": 1, "rmg": 0} if arch == "cdna" else {})).numpy(),
+           x16.astype(np.float32) @ w_ref.T, 2e-2)
     mw_u8, mw_ref = _make_q8_0(rng, 64, 256)
     xm = rng.standard_normal((1, 256)).astype(np.float32)
     got_m = _qgemv(dev, mw_u8, _rt(xm), _rt(np.array([2, 0], dtype=np.int32)), g0, qtype=8, tokens=2, x_rows=1, out_features=16,
@@ -162,7 +163,8 @@ class TestSlopKernelsUIR(unittest.TestCase):
     x64, vt = _rt(x64_np := rng.standard_normal((64, 1280)).astype(np.float16)), UOp.variable("valid_tokens", 1, 64)
     for nt in (19, 37):  # m_blks=4, m_tiles=1 exercises CDNA m_blks shrinking + symbolic reuse
       got = _krun(f"{arch}_gemm_f16", (64, 64), dev, w_u8, x64, g0, vt.bind(nt), qtype=8, m_blks=4, m_tiles=1,
-                  out_features=64, in_features=1280, raw_bytes=int(w_u8.numel())).numpy()
+                  out_features=64, in_features=1280, raw_bytes=int(w_u8.numel()),
+                  **({"groups": 1, "rmg": 0} if arch == "cdna" else {})).numpy()
       _close(got[:nt], x64_np[:nt].astype(np.float32) @ w_ref.T, 2e-2)
     cfg_kw = dict(num_blocks=1, dim=256, hidden_dim=256, n_heads=4, n_kv_heads=2, norm_eps=1e-5, vocab_size=64,
                   head_dim=64, rope_theta=10000.0, rope_dim=64, v_head_dim=64, max_context=512)
@@ -728,6 +730,72 @@ class TestSlopKernelsUIR(unittest.TestCase):
     self.assertEqual(blk._attend(Tensor.zeros(1, 8, 64, device=dev), (8,), None)[1].dtype, dtypes.bool)
     self.assertIsNone(llm_ops.compressed_attn(Tensor.zeros(1, 8, H, D, device=dev), kw_t, kp_t, None, sink_t, freqs_t, 0,
                                               sw=S, ratio=ratio, rope_dim=rope_dim))
+
+  def test_exact_cdna_gemm_2d(self):
+    dev, tgt = self._require_amd()
+    if tgt[0] != 9: self.skipTest("CDNA only")
+    from slopkernels.bench import _QUANT_META, _dequant_rows_np, _iq_lut, _make_tile_np
+    from tinygrad.llm import ops as llm_ops
+    rng = np.random.default_rng(53)
+    def _packed(qname:str, rows:int, cols:int) -> tuple[Tensor, np.ndarray]:
+      qtype, blk = _QUANT_META[qname][:2]
+      tile = _make_tile_np(qname, seed=11)
+      return _rt(np.resize(tile, rows * cols * blk // 256)), _dequant_rows_np(tile, qtype, 0, rows, cols * blk // 256, cols)
+    w_q6, ref_q6 = _packed("Q6_K", 128, 256)
+    x_np = rng.normal(0, 0.3, (1, 16, 2, 256)).astype(np.float32)
+    vt = UOp.variable("toks", 1, 16).bind(11)
+    out = llm_ops.linear_quant(w_q6, _rt(x_np)[:, :vt], 14, in_features=256, out_features=128, groups=2)
+    assert out is not None
+    self.assertIn("cdna_gemm_2d", {u.arg.name for u in out.uop.toposort(enter_calls=True) if u.op is Ops.SINK and u.arg})
+    got = out.pad_to((1, 16, 2, 64)).numpy()[0, :11]
+    for g in range(2): _close(got[:, g], x_np[0, :11, g] @ ref_q6[g * 64:(g + 1) * 64].T, 2e-2, 2e-2)
+    w_iq1, ref_iq1 = _packed("IQ1_S", 64, 256)
+    x1_np = rng.normal(0, 0.3, (128, 256)).astype(np.float16)
+    out1 = _krun("cdna_gemm_f16", (128, 64), dev, w_iq1, _rt(x1_np), _iq_lut(19, dev)[0], UOp.const(16), qtype=19, m_blks=2, m_tiles=4,
+                 out_features=64, in_features=256, raw_bytes=int(w_iq1.numel()), groups=1, rmg=0)
+    self.assertIn("cdna_gemm_2d", {u.arg.name for u in out1.uop.toposort(enter_calls=True) if u.op is Ops.SINK and u.arg})
+    _close(out1.numpy()[:16], x1_np[:16].astype(np.float32) @ ref_iq1.T, 3e-2, 3e-2)
+
+  def test_exact_cdna_dense_f16_gemm(self):
+    _, tgt = self._require_amd()
+    if tgt[0] != 9: self.skipTest("CDNA only")
+    from tinygrad.llm import ops as llm_ops
+    rng = np.random.default_rng(61)
+    # N=24, K=544 (n_blks=1, k_tiles=34, k_quads=9, wk=8, k_steps=2): covers red_lds K-split, multi-step ks, K/N-tails, sc>1, symbolic vt
+    w_sm, x_sm = rng.normal(0, 0.2, (24, 544)).astype(np.float16), rng.normal(0, 2000.0, (1, 16, 544)).astype(np.float32)
+    vt = UOp.variable("toks", 1, 16).bind(11)
+    out_sm = llm_ops.linear_dense(_rt(w_sm), _rt(x_sm)[:, :vt])
+    assert out_sm is not None
+    self.assertIn("cdna_dense_f16_gemm", {u.arg.name for u in out_sm.uop.toposort(enter_calls=True) if u.op is Ops.SINK and u.arg})
+    _close(out_sm.pad_to((1, 16, 24)).numpy()[0, :11], x_sm[0, :11] @ w_sm.astype(np.float32).T, 1e-2, 1e-2)
+
+  def test_exact_linear_dense_lazy_unwrap(self):
+    self._require_amd()
+    from tinygrad.llm import ops as llm_ops
+    rng = np.random.default_rng(67)
+    def _knames(t:Tensor|None) -> list[str]:
+      assert t is not None
+      with Context(ALLOW_DEVICE_USAGE=0): linear, _ = t.linear_with_externs()
+      return [c.src[0].arg.name if c.src[0].arg else "" for c in linear.src if c.src[0].op is Ops.SINK]
+    x1, x1_t = (x1_np := rng.normal(0, 0.3, (1, 256)).astype(np.float32)), _rt(x1_np)
+    w_bf = _rt(rng.normal(0, 0.2, (64, 256)).astype(np.float32)).cast(dtypes.bfloat16).realize()
+    self.assertEqual(_knames(llm_ops.linear_dense(w_bf.cast(dtypes.half), x1_t)), ["linear_f16_gemv"])
+    out_bf = llm_ops.linear_dense(w_bf.cast(dtypes.half), x1_t)
+    assert out_bf is not None
+    _close(out_bf.numpy(), x1 @ w_bf.float().numpy().T, 1e-2, 1e-2)
+    w_f32_np = rng.normal(0, 0.2, (256, 256)).astype(np.float32)
+    w_f32 = _rt(w_f32_np)
+    self.assertEqual(_knames(llm_ops.linear_dense(w_f32.cast(dtypes.half), x1_t)), ["linear_f16_gemv"])
+    out_f32 = llm_ops.linear_dense(w_f32.cast(dtypes.half), x1_t)
+    assert out_f32 is not None
+    _close(out_f32.numpy(), x1 @ w_f32_np.T, 5e-3, 5e-3)
+    # Non-buffer lazy graphs (e.g. Q4_0 dequant, arithmetic) and misaligned bitcasts must fall back to None
+    w_q40 = ggml_data_to_tensor(Tensor.empty(256 * 256 // 32 * 18, dtype=dtypes.uint8).realize(), 256 * 256, 2).reshape(256, 256).cast(dtypes.half)
+    raw_u8 = Tensor.empty(256 * 256 * 4 + 4, dtype=dtypes.uint8).realize()
+    w_mis = raw_u8[2:2 + 256 * 256 * 4].bitcast(dtypes.float32).reshape(256, 256).cast(dtypes.half)
+    for bad_w in (w_q40, (w_f32 + 1.0).cast(dtypes.half), w_mis):
+      self.assertIsNone(llm_ops.linear_dense(bad_w, x1_t))
+      self.assertIsNone(llm_ops.linear_dense(bad_w, Tensor.empty(16, 256, dtype=dtypes.float32).realize()))
 
 if __name__ == "__main__":
   unittest.main()

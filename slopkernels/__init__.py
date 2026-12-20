@@ -183,7 +183,9 @@ def _b_gemm(kg:int, ln:int) -> UOp:
   qt, mb, mt, inf, outf = _t("qtype", 8, 40), _t("m_blks"), _t("m_tiles", 1, 8), _t("in_features", 32), _t("out_features", 16)
   rb, gl = _t("raw_bytes", 1, 1 << 40), _grid_len(qt)
   tok = mb * (mt * 16)
-  p_out, p_raw, p_x, p_grid = _p(0, (tok, outf), "f32"), _p(1, (rb,), "u8"), _p(2, (tok, inf), "f16"), _p(3, (gl,), "u32")
+  grp = _t("groups", 1, 64) if kg == 4 else None
+  rows = grp * tok if grp is not None else tok
+  p_out, p_raw, p_x, p_grid = _p(0, (rows, outf), "f32"), _p(1, (rb,), "u8"), _p(2, (rows, inf), "f16"), _p(3, (gl,), "u32")
   vt_in, vtok = (vt_raw := _v(4, "valid_tokens")), vt_raw.minimum(tok).maximum(1)
   if kg == 1:  # RDNA3: Direct-A + Single-Buffered-B + 1-Stage Reg Prefetch 2D FP16 WMMA + in-WG K-split (wk=2,4,8)
     c_lg = (tok >= 128) & (tok % 128).eq(0) & (outf % 64).eq(0) & (inf % 128).eq(0) & (((tok // 128) * (outf // 64)) >= 192)
@@ -206,9 +208,15 @@ def _b_gemm(kg:int, ln:int) -> UOp:
     bm_r3 = wm * tm * 16
     return _gguf._rdna3_gemm_2d_kernel(p_out, p_raw, p_x, p_grid, m_blks=(vtok + bm_r3 - 1) // bm_r3, n_blks=outf // (wn * tn * 16),
                                        wm=wm, wn=wn, tm=tm, tn=tn, bk=bk, out_features=outf, in_features=inf, ggml_type=qt, wk=wk)
-  if kg != 2:
-    return _gguf._quant_linear_f16_wmma_kernel(p_out, p_raw, p_x, p_grid, m_blks=(vtok + mt * 16 - 1) // (mt * 16), m_tiles=mt,
+  if grp is not None:
+    k_fb = _gguf._quant_linear_f16_wmma_kernel(p_out, p_raw, p_x, p_grid, m_blks=(vtok + mt * 16 - 1) // (mt * 16), m_tiles=mt,
                                                out_features=outf, in_features=inf, ggml_type=qt, kgroups=kg, lanes=ln)
+    is_cf = _gguf._qswitch(qt, [(q, UOp.const(q in _gguf._CDNA_MOE_QUANTS, dtypes.bool)) for q in _gguf.QUANT_NAMES])
+    rmg, tm_c = _t("rmg", 0, 1), (tok >= 64).where(4, (tok >= 32).where(2, 1))
+    k_2d = _gguf._cdna_gemm_2d_kernel(p_out, p_raw, p_x, p_grid, m_tok=tok, out_features=outf, in_features=inf,
+                                      ggml_type=qt, groups=grp, tm=tm_c, vtok=vtok, rmg=rmg)
+    use_2d = is_cf & (inf % 64).eq(0) & ((grp > 1) | (tok >= 128) | (qt.eq(_gguf.Q4_K) & (tok >= 32)))
+    return UOp(Ops.WHERE, src=(use_2d, k_2d, k_fb))
   # RDNA4: 2/3-stage OTF FP8 2D WMMA (M>=48, N>=2048): quant_x_rm_lg (bk=128) or row_amax+apply (bk=64) -> dense FP8 WMMA -> ZLDS F16 -> F16 WMMA
   mt_tot, kc_d, kt_128 = mb * mt, (inf // 64).maximum(1), (inf // 128).maximum(1)
   xt_d, xsc_d = UOp.alloc((mt_tot, kc_d * 4, 32, 2), dtypes.uint32, slot=0), UOp.alloc((mt_tot, 16), dtypes.float32, slot=1)
@@ -384,6 +392,10 @@ def _b_cdna_comp_attn() -> UOp:
   cp = k_part.call(partial, stats, p_q, p_kw, p_kp, p_idx, p_sink, p_frq, pos)
   return UOp.sink(k_comb.call(p_out, partial.after(cp), stats.after(cp), p_frq, pos))
 
+def _b_cdna_dense_gemm() -> UOp:
+  M, N, K = _t("M", 16, 65536), _t("N", 1, 1 << 20), _t("K", 16, 1 << 20)
+  return _amd._cdna_dense_f16_gemm_kernel(_p(0, (M, N), "f32"), _p(1, (N, K), "f16"), _p(2, (M, K), "f32"), M=M, N=N, K=K)
+
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
   "amd_gemv_quant_f32": _b_qgemv,
@@ -397,6 +409,7 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "amd_loop_ctrl": _b_loop_ctrl,
   "amd_indexer_topk": _b_indexer_topk,
   "cdna_compressed_attn": _b_cdna_comp_attn,
+  "cdna_dense_f16_gemm": _b_cdna_dense_gemm,
 }
 
 def _emit(name:str) -> str:
