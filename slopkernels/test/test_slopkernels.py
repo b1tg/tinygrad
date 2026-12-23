@@ -948,5 +948,137 @@ class TestSlopKernelsUIR(unittest.TestCase):
       self.assertLess(float(ref_lg[pos].max() - ref_lg[pos, tok]), 0.05)
     self.assertTrue(all(j.cnt >= 3 for j in model.jits.values()))
 
+  @unittest.skipIf(DEV.interface.startswith("MOCK"), "slow on MOCKGPU")
+  def test_qwen4exp_jits_equiv_to_spec(self):
+    self._require_amd(no_cdna=True)
+    from unittest.mock import patch
+    from tinygrad.llm.model import Transformer
+    from slopkernels.models import qwen4exp as qwen4_mod
+    from slopkernels.specs.qwen4exp import Qwen4ExpConfig, qwen4exp_spec
+    rng = np.random.default_rng(307)
+    D, H_e, H_sh, E_n, K_e, C_hc, R_hc = 64, 64, 64, 8, 2, 4, 32
+    H, H_kv, D_h, R_d, H_k, H_v, D_k, K_c = 2, 1, 128, 32, 2, 4, 32, 4
+    H_i, D_i, kp_i, idx_topk, V, PV, ctx = 2, 64, 4, 16, 60, 64, 48
+    ple_hd, ple_vs, ple_mults, ple_kc = 32, [17, 19], [23703573, 20109073], 4
+    conv_ch, vd = (2 * H_k + H_v) * D_k, H_v * D_k
+    kv = {"general.architecture": "qwen4exp", "qwen4exp.block_count": 2, "qwen4exp.embedding_length": D,
+          "qwen4exp.expert_feed_forward_length": H_e, "qwen4exp.expert_shared_feed_forward_length": H_sh,
+          "qwen4exp.expert_count": E_n, "qwen4exp.expert_used_count": K_e, "qwen4exp.attention.head_count": H,
+          "qwen4exp.attention.head_count_kv": H_kv, "qwen4exp.attention.key_length": D_h, "qwen4exp.rope.dimension_count": R_d,
+          "qwen4exp.rope.freq_base": 10000.0, "qwen4exp.vocab_size": V, "qwen4exp.context_length": ctx,
+          "qwen4exp.attention.layer_norm_rms_epsilon": 1e-6, "qwen4exp.full_attention_interval": 2,
+          "qwen4exp.attention.compress_ratios": [0, kp_i], "qwen4exp.ssm.conv_kernel": K_c, "qwen4exp.ssm.group_count": H_k,
+          "qwen4exp.ssm.state_size": D_k, "qwen4exp.ssm.time_step_rank": H_v, "qwen4exp.ssm.inner_size": vd,
+          "qwen4exp.hyper_connection.count": C_hc, "qwen4exp.hyper_connection.low_rank": R_hc,
+          "qwen4exp.attention.indexer.head_count": H_i, "qwen4exp.attention.indexer.key_length": D_i,
+          "qwen4exp.attention.indexer.top_k": idx_topk, "qwen4exp.ple.layers": [1],
+          "qwen4exp.embedding_length_per_layer_input": ple_hd, "qwen4exp.ple.head_vocab_sizes": ple_vs,
+          "qwen4exp.ple.layer_multipliers": ple_mults, "qwen4exp.ple.eos_token_id": V - 1, "qwen4exp.ple.conv_kernel": ple_kc,
+          "tokenizer.ggml.tokens": [str(i) for i in range(V)]}
+    entries, w_ref, _add_q, _add_f = self._fake_gguf_builders(rng)
+    def _add_q_nd(name:str, shape:tuple[int, ...]):
+      n_el = int(np.prod(shape))
+      raw = np.zeros((n_el // 32, 34), dtype=np.uint8)
+      raw[:, :2], q = np.array([0.02], dtype=np.float16).view(np.uint8), rng.integers(-35, 35, size=(n_el // 32, 32), dtype=np.int8)
+      raw[:, 2:] = q.view(np.uint8)
+      w_ref[name] = Tensor((q.astype(np.float32) * np.float32(np.float16(0.02))).reshape(shape), device="CPU").realize()
+      entries[name] = (Tensor(raw.reshape(-1), device="CPU"), shape, 8)
+    _add_q("token_embd.weight", PV, D)
+    _add_q("output.weight", PV, D)
+    _add_q("output_hc_down.weight", R_hc, C_hc * D)
+    _add_q("output_hc_up.weight", C_hc * D, R_hc)
+    _add_f("output_hc_norm.weight", (C_hc * D,))
+    ple_rows = sum(ple_vs)
+    _add_q("per_layer_token_embd.weight", ple_rows, ple_hd)
+    ple_ref = w_ref.pop("per_layer_token_embd.weight")
+    for i in range(2):
+      p = f"blk.{i}."
+      for hk in ("hc_attn", "hc_ffn"):
+        _add_f(p + f"{hk}_norm.weight", (C_hc * D,))
+        _add_q(p + f"{hk}_down_inject.weight", R_hc + C_hc, C_hc * D)
+        _add_q(p + f"{hk}_up.weight", C_hc * D, R_hc)
+      _add_f(p + "ffn_gate_inp.weight", (E_n, D), 0.0, 0.4)
+      _add_f(p + "ffn_gate_inp_shexp.weight", (D,), 0.0, 0.1)
+      _add_q_nd(p + "ffn_gate_exps.weight", (E_n, H_e, D))
+      _add_q_nd(p + "ffn_up_exps.weight", (E_n, H_e, D))
+      _add_q_nd(p + "ffn_down_exps.weight", (E_n, D, H_e))
+      for k, o, inf in (("ffn_gate_shexp", H_sh, D), ("ffn_up_shexp", H_sh, D), ("ffn_down_shexp", D, H_sh)): _add_q(p + k + ".weight", o, inf)
+      if i == 1:
+        _add_f(p + "ple_key.weight", (C_hc * D, len(ple_vs) * ple_hd), 0.0, 0.1)
+        _add_f(p + "ple_value.weight", (D, len(ple_vs) * ple_hd), 0.0, 0.1)
+        for nk in ("ple_norm_key", "ple_norm_query", "ple_norm_conv"): _add_f(p + nk + ".weight", (C_hc * D,))
+        _add_f(p + "ple_conv1d.weight", (C_hc * D, ple_kc), 0.0, 0.15)
+      if i == 0:
+        _add_q(p + "attn_qkv_gate.weight", conv_ch + vd, D)
+        _add_q(p + "ssm_beta_alpha.weight", 2 * H_v, D)
+        _add_q(p + "ssm_out.weight", D, vd)
+        _add_f(p + "ssm_dt.bias", (H_v,), 0.0, 0.2)
+        _add_f(p + "ssm_a", (H_v,), -0.5, 0.1)
+        _add_f(p + "ssm_conv1d.weight", (conv_ch, K_c), 0.0, 0.2)
+        _add_f(p + "ssm_norm.weight", (D_k,))
+      else:
+        for k in ("attn_q_norm", "attn_k_norm"): _add_f(p + k + ".weight", (D_h,))
+        _add_q(p + "attn_q.weight", 2 * H * D_h, D)
+        for k in ("attn_k", "attn_v"): _add_q(p + k + ".weight", H_kv * D_h, D)
+        _add_q(p + "attn_output.weight", D, H * D_h)
+        _add_f(p + "indexer.q_proj.weight", (H_i * D_i, D), 0.0, 0.1)
+        _add_f(p + "indexer.k_proj.weight", (D_i, D), 0.0, 0.1)
+        for k in ("indexer.q_norm", "indexer.k_norm"): _add_f(p + k + ".weight", (D_i,))
+    cfg = Qwen4ExpConfig.from_kv(kv, w_ref, max_context=ctx, ple_head_dim=ple_hd)
+    spy, lg_buf = self._spy_logits(qwen4_mod, V)
+    with patch("tinygrad.llm.model.gguf_parse", return_value=(kv, entries)), spy, Context(SLOP=2):
+      model, _ = Transformer.from_gguf("fake.gguf", max_context=ctx)
+      self.assertTrue(model.recurrent)
+      # Prompt len 22 > idx_topk=16 tests both dense (<=16) and sparse (>16) QSA + PLE + multi-chunk prefill + decode
+      prompt = [int(x) for x in np.random.default_rng(19).integers(0, V - 1, size=22)]
+      got, checks = list(prompt), []
+      gen = model.generate(got, temperature=0.0)
+      for i in range(4):
+        tok = next(gen)
+        checks.append((len(prompt) - 1 + i, tok, lg_buf.numpy()[0].copy()))
+      self.assertEqual((model.get_start_pos(got + [1]), model.get_start_pos(prompt[:6])), (len(got) - 1, 0))
+      seq = list(got) + [1, 2]
+      tok = next(model.generate(list(seq), temperature=0.0))
+      checks.append((len(seq) - 1, tok, lg_buf.numpy()[0].copy()))
+      seq = seq + [tok]
+      # Full divergence reset to dense regime (plen=10 <= idx_topk=16)
+      p1 = list(prompt[:10])
+      tok_r = next(model.generate(p1, chunk_size=1, temperature=0.0))
+      lg_r = lg_buf.numpy()[0].copy()
+    ref_lg = qwen4exp_spec(Tensor([seq[:-1]], dtype=dtypes.int32, device="CPU"), w_ref, cfg, ple_ref)[0, :, :V].numpy()
+    for pos, tok, got_lg in checks:
+      np.testing.assert_allclose(got_lg, ref_lg[pos], rtol=3e-2, atol=6e-2)
+      self.assertLess(float(ref_lg[pos].max() - ref_lg[pos, tok]), 0.05)
+    np.testing.assert_allclose(lg_r, ref_lg[9], rtol=3e-2, atol=6e-2)
+    self.assertLess(float(ref_lg[9].max() - ref_lg[9, tok_r]), 0.05)
+
+  @unittest.skipIf(DEV.interface.startswith("MOCK"), "slow on MOCKGPU")
+  def test_qwen4exp_qsa_and_f16_wmma(self):
+    dev, tgt = self._require_amd(no_cdna=True)
+    if tgt[0] != 11: self.skipTest("RDNA3 QSA dense+WMMA & F16 WMMA only")
+    from tinygrad.llm import ops
+    rng = np.random.default_rng(311)
+    # 1. RDNA3 F16 dense WMMA (qtype=1)
+    w_np, x_np = rng.normal(0, 0.2, (64, 128)).astype(np.float16), rng.normal(0, 0.2, (32, 128)).astype(np.float16)
+    got_f16 = ops.linear_dense(_rt(w_np), _rt(x_np))
+    assert got_f16 is not None
+    np.testing.assert_allclose(got_f16.numpy(), x_np.astype(np.float32) @ w_np.astype(np.float32).T, rtol=5e-3, atol=5e-3)
+    # 2. QSA sparse attn G=8, T=32 (exercises rdna3_flash_attn dense fast-path + qsa_flash_wmma sparse + C=48 decode combine)
+    q = _rt(rng.normal(0, 0.2, (1, 8, 32, 128)).astype(np.float16))
+    kv = _rt(rng.normal(0, 0.2, (2, 1, 1, 128, 128)).astype(np.float16))
+    iq, kp = _rt(rng.normal(0, 0.2, (32, 2, 64)).astype(np.float32)), _rt(rng.normal(0, 0.2, (1, 32, 64)).astype(np.float32))
+    for sp, vt in [(0, 32), (64, 32), (64, 19)]:
+      got = _krun("amd_qsa_sparse_attn", (1, 8, 32, 128), dev, q, kv, iq, kp, UOp.const(sp), UOp.const(vt),
+                  tokens=32, H_kv=1, G=8, d_blks=2, N_kv=128, H_i=2, D_i=64, N_p=32, kpool=4, K_pools=16, C=1, arch=11).numpy()[:, :, :vt]
+      ref = _krun("amd_qsa_sparse_attn", (1, 8, 32, 128), dev, q, kv, iq, kp, UOp.const(sp), UOp.const(vt),
+                  tokens=32, H_kv=1, G=8, d_blks=2, N_kv=128, H_i=2, D_i=64, N_p=32, kpool=4, K_pools=16, C=1, arch=12).numpy()[:, :, :vt]
+      np.testing.assert_allclose(got, ref, rtol=5e-3, atol=5e-3)
+    q1, iq1 = _rt(rng.normal(0, 0.2, (1, 8, 1, 128)).astype(np.float16)), _rt(rng.normal(0, 0.2, (1, 2, 64)).astype(np.float32))
+    got_d = _krun("amd_qsa_sparse_attn", (1, 8, 1, 128), dev, q1, kv, iq1, kp, UOp.const(96), UOp.const(1),
+                  tokens=1, H_kv=1, G=8, d_blks=2, N_kv=128, H_i=2, D_i=64, N_p=32, kpool=4, K_pools=16, C=48, arch=11).numpy()
+    ref_d = _krun("amd_qsa_sparse_attn", (1, 8, 1, 128), dev, q1, kv, iq1, kp, UOp.const(96), UOp.const(1),
+                  tokens=1, H_kv=1, G=8, d_blks=2, N_kv=128, H_i=2, D_i=64, N_p=32, kpool=4, K_pools=16, C=1, arch=12).numpy()
+    np.testing.assert_allclose(got_d, ref_d, rtol=5e-3, atol=5e-3)
+
 if __name__ == "__main__":
   unittest.main()

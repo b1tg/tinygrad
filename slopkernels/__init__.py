@@ -81,7 +81,7 @@ def _b_qgemv() -> UOp:
   w1 = (inf <= 1024) | (is_moe.logical_not() & tok.eq(1) & (outf <= 1024) & (inf <= 5120)) | (is_moe & (tok >= 16) & (inf <= 2048))
   is_rpw2 = _gguf._qswitch(qt, [(q, UOp.const(q in _gguf._RPW2_QUANTS, dtypes.bool)) for q in _gguf.QUANT_NAMES])
   rpw_dec = (r3_w2.logical_not() & (is_rpw2 | (is_moe.logical_not() & tok.eq(1) & (inf >= 12288)))).where(
-    (inf <= 1024).where(1, (outf % 2).eq(0).where(2, 1)), 1)
+    (inf <= 1024).where((is_moe & is_rpw2 & (outf % 4).eq(0)).where(4, 1), (outf % 2).eq(0).where(2, 1)), 1)
   rpw_pre = ((tok <= 32) | (outf % 4).ne(0)).where((outf % 2).eq(0).where(2, 1), 4)
   rpw = (is_moe & (tok >= 16)).where(rpw_pre, rpw_dec)
   wk_cap = (is_moe & (tok >= 16)).where(4, (rpw_dec.eq(2) | r3_w2).where(8, 16))
@@ -124,10 +124,13 @@ def _b_qgemv() -> UOp:
   cond_moe_fp8 = arch.eq(12) & cond_moe_base & is_otf
   cond_moe_r3 = arch.eq(11) & cond_moe_base & is_r3_moe & cond_moe_sdot.logical_not()
   tm_m128 = (tok >= ne_safe * 32).where(2, 1)
-  use_r3_lg = (inf % 128).eq(0) & (tok >= ne_safe * 32)
-  use_r3_bm32 = (inf % 128).eq(0) & use_r3_lg.logical_not() & (tok >= ne_safe * 8) & (qt.eq(_gguf.Q4_K) | qt.eq(_gguf.Q5_K) | qt.eq(_gguf.MXFP4))
-  wm_r3m, wn_r3m = (use_r3_lg | use_r3_bm32).where(2, 1), use_r3_bm32.where(2, 4)
-  tm_r3m, tn_r3m = use_r3_lg.where(2, 1), use_r3_bm32.where(2, 1)
+  use_r3_lg = (inf % 128).eq(0) & (tok >= ne_safe * 48)
+  r3_bm32_lo = (qt.eq(_gguf.Q4_K) | qt.eq(_gguf.Q5_K) | qt.eq(_gguf.MXFP4)).where(ne_safe * 8, ne_safe * 12)
+  use_r3_bm32 = (inf % 128).eq(0) & use_r3_lg.logical_not() & (tok >= r3_bm32_lo)
+  use_r3_bn128 = use_r3_bm32 & (outf >= 1024) & (outf % 128).eq(0) & ((tok // 32).maximum(ne_safe) * (outf // 128) >= 256)
+  wm_r3m = (use_r3_lg | (use_r3_bm32 & use_r3_bn128.logical_not())).where(2, 1)
+  wn_r3m = (use_r3_bm32 & use_r3_bn128.logical_not()).where(2, 4)
+  tm_r3m, tn_r3m = (use_r3_lg | use_r3_bn128).where(2, 1), use_r3_bm32.where(2, 1)
   bm_r3m = wm_r3m * tm_r3m * 16
   bk_r3m = ((inf % 128).eq(0) & use_r3_lg.logical_not() & use_r3_bm32.logical_not() & is_r3_iq3.logical_not()).where(128, 64)
   tm_cdna = (tok >= ne_safe * 12).where(2, 1)
@@ -185,7 +188,7 @@ def _b_qgemv() -> UOp:
     cond_moe_sdot, k_moe_sdot_pipe, UOp(Ops.WHERE, src=(cond_moe_r3, k_moe_r3_pipe, k_sel))))))))
 
 def _b_gemm(kg:int, ln:int) -> UOp:
-  qt, mb, mt, inf, outf = _t("qtype", 8, 40), _t("m_blks"), _t("m_tiles", 1, 8), _t("in_features", 32), _t("out_features", 16)
+  qt, mb, mt, inf, outf = _t("qtype", 1 if kg == 1 else 8, 40), _t("m_blks"), _t("m_tiles", 1, 8), _t("in_features", 32), _t("out_features", 16)
   rb, gl = _t("raw_bytes", 1, 1 << 40), _grid_len(qt)
   tok = mb * (mt * 16)
   p_out, p_raw, p_x, p_grid = _p(0, (tok, outf), "f32"), _p(1, (rb,), "u8"), _p(2, (tok, inf), "f16"), _p(3, (gl,), "u32")
@@ -204,7 +207,8 @@ def _b_gemm(kg:int, ln:int) -> UOp:
     wn = use_wk.where(use_w4.where(1, 2), c_wn2.where(2, 1))
     tm = use_wk.where(use_w4.where(tok.eq(16).where(1, 2), 4), c_lg.where(2, c_md.where(2, (tok % 32).eq(0).where(2, 1))))
     tn = use_wk.where(use_w4.where(1, 2), c_lg.where(4, c_md.where(2, 1)))
-    is_r3_fast = _gguf._qswitch(qt, [(q, UOp.const(q in _gguf._R3_FAST_B_QUANTS, dtypes.bool)) for q in _gguf.QUANT_NAMES])
+    is_r3_fast = _gguf._qswitch(qt, [(_gguf.F16, UOp.const(True, dtypes.bool))] +
+                                [(q, UOp.const(q in _gguf._R3_FAST_B_QUANTS, dtypes.bool)) for q in _gguf.QUANT_NAMES])
     bk = use_wk.where(use_w4.where(256, 128), c_lg.where(
       ((inf % 128).eq(0) & (tok >= 256) & is_r3_fast & qt.ne(_gguf.IQ1_S)).where(128, 64),
       c_md.where((inf % 128).eq(0).where(128, 64), (inf % 64).eq(0).where(64, 32))))
@@ -406,17 +410,126 @@ def _b_gdn_ab(x_dt:str) -> UOp:
                                  valid_tokens=_v(7, "valid_tokens"), H_v=hv, D=d, dpp=dpp)
 
 def _b_gdn_conv_qknorm() -> UOp:
-  tok, hk, hv, dh, kc = _t("tokens"), _t("H_k", 1, 256), _t("H_v", 1, 256), _t("D_h", 32, 256), _t("K_conv", 2, 16)
+  tok, hk, hv, dh, kc, qs = _t("tokens"), _t("H_k", 1, 256), _t("H_v", 1, 256), _t("D_h", 32, 256), _t("K_conv", 2, 16), _t("qkv_stride", 32)
   conv_ch = (2 * hk + hv) * dh
   return _amd._amd_gdn_conv_qknorm_kernel(_p(0, (1, hk, tok, dh), "f32"), _p(1, (1, hk, tok, dh), "f32"), _p(2, (1, hv, tok, dh), "f32"),
-                                          _p(3, (1, kc - 1, conv_ch), "f32"), _p(4, (tok, conv_ch), "f32"), _p(5, (conv_ch, kc), "f32"),
+                                          _p(3, (1, kc - 1, conv_ch), "f32"), _p(4, (tok, qs), "f32"), _p(5, (conv_ch, kc), "f32"),
                                           start_pos=_v(6, "start_pos"), valid_tokens=_v(7, "valid_tokens"),
                                           H_k=hk, H_v=hv, D_h=dh, K_conv=kc, dpp=_t("arch", 9, 12) >= 11)
 
 def _b_gdn_norm_gate(z_dt:str) -> UOp:
-  tok, hv, dv, eps, dpp = _t("tokens"), _t("H_v", 1, 256), _t("D_v", 32, 256), _t("eps", 0.0, 1.0, dtypes.float32), _t("arch", 9, 12) >= 11
-  return _amd._amd_gdn_norm_gate_kernel(_p(0, (tok, hv * dv), z_dt), _p(1, (1, hv, tok, dv), "f32"), _p(2, (tok, hv * dv), "f32"),
-                                        _p(3, (dv,), "f32"), valid_tokens=_v(4, "valid_tokens"), H_v=hv, D_v=dv, eps=eps, dpp=dpp)
+  tok, hv, dv, gs, go = _t("tokens"), _t("H_v", 1, 256), _t("D_v", 32, 256), _t("gate_stride", 32), _t("gate_off", 0)
+  eps, sg, dpp = _t("eps", 0.0, 1.0, dtypes.float32), _t("silu_gate", 0, 1), _t("arch", 9, 12) >= 11
+  return _amd._amd_gdn_norm_gate_kernel(_p(0, (tok, hv * dv), z_dt), _p(1, (1, hv, tok, dv), "f32"), _p(2, (tok, gs), "f32"),
+                                        _p(3, (dv,), "f32"), valid_tokens=_v(4, "valid_tokens"),
+                                        H_v=hv, D_v=dv, eps=eps, silu_gate=sg, gate_off=go, dpp=dpp)
+
+def _b_hc_res_norm(xn_dt:str) -> UOp:
+  tok, C, D, R, di_w = _t("tokens"), _t("C", 1, 16), _t("D", 4), _t("R", 4), _t("di_w", 4)
+  mode, lo, eps, dpp = _t("mode", 0, 2), _t("last_only", 0, 1), _t("eps", 0.0, 1.0, dtypes.float32), _t("arch", 9, 12) >= 11
+  h_rows, x_w = lo.ne(0).where(1, tok), mode.eq(2).where(D, C * D)
+  return _amd._amd_hc_res_norm_kernel(_p(0, (h_rows, C * D), "f32"), _p(1, (h_rows, C * D), xn_dt), _p(2, (tok, x_w), "f32"),
+                                      _p(3, (tok, D), "f32"), _p(4, (tok, di_w), "f32"), _p(5, (C * D,), "f32"),
+                                      valid_tokens=_v(6, "valid_tokens"), C=C, D=D, R=R, mode=mode, last_only=lo, eps=eps, dpp=dpp)
+
+def _b_hc_down_silu(out_dt:str) -> UOp:
+  tok, R, di_w, C = _t("tokens"), _t("R", 4), _t("di_w", 4), _t("C", 1, 16)
+  return _amd._amd_hc_down_silu_kernel(_p(0, (tok, R), out_dt), _p(1, (tok, di_w), "f32"), valid_tokens=_v(2, "valid_tokens"), R=R, C=C)
+
+def _b_hc_up_mix(out_dt:str) -> UOp:
+  tok, C, D = _t("tokens"), _t("C", 1, 16), _t("D", 4)
+  return _amd._amd_hc_up_mix_kernel(_p(0, (tok, D), out_dt), _p(1, (tok, C * D), "f32"), _p(2, (tok, C * D), out_dt),
+                                    valid_tokens=_v(3, "valid_tokens"), C=C, D=D)
+
+def _b_gdn_ba_act() -> UOp:
+  tok, hv = _t("tokens"), _t("H_v", 1, 256)
+  return _amd._amd_gdn_ba_act_kernel(_p(0, (1, hv, tok), "f32"), _p(1, (1, hv, tok, 1), "f32"), _p(2, (tok, 2 * hv), "f32"),
+                                     _p(3, (hv,), "f32"), _p(4, (hv,), "f32"), valid_tokens=_v(5, "valid_tokens"), H_v=hv)
+
+def _b_moe_topk_softmax() -> UOp:
+  tok, E, K, dpp = _t("tokens"), _t("E", 2, 1024), _t("K", 1, 32), _t("arch", 9, 12) >= 11
+  return _amd._amd_moe_topk_softmax_kernel(_p(0, (tok, K), "i32"), _p(1, (tok, K), "f32"), _p(2, (tok, E), "f32"),
+                                           valid_tokens=_v(3, "valid_tokens"), E=E, K=K, dpp=dpp)
+
+def _b_hc_up_mix_q8() -> UOp:
+  C, D, R, di_w, rb, dpp = _t("C", 1, 16), _t("D", 4), _t("R", 32), _t("di_w", 32), _t("raw_bytes", 1, 1 << 40), _t("arch", 9, 12) >= 11
+  return _gguf._amd_hc_up_mix_q8_kernel(_p(0, (1, D), "f32"), _p(1, (rb,), "u8"), _p(2, (1, di_w), "f32"), _p(3, (1, C * D), "f32"),
+                                        C=C, D=D, R=R, dpp=dpp)
+
+def _b_hc_moe_res_norm(dt:str) -> UOp:
+  tok, K, C, D, R, di_w = _t("tokens"), _t("K", 1, 32), _t("C", 1, 16), _t("D", 4), _t("R", 4), _t("di_w", 4)
+  lo, eps, dpp = _t("last_only", 0, 1), _t("eps", 0.0, 1.0, dtypes.float32), _t("arch", 9, 12) >= 11
+  h_rows = lo.ne(0).where(1, tok)
+  return _amd._amd_hc_moe_res_norm_kernel(
+    _p(0, (h_rows, C * D), "f32"), _p(1, (h_rows, C * D), dt), _p(2, (tok, C * D), "f32"), _p(3, (tok, K, D), "f32"),
+    _p(4, (tok, K), "f32"), _p(5, (tok, D), "f32"), _p(6, (tok, D), dt), _p(7, (D,), "f32"), _p(8, (tok, di_w), "f32"),
+    _p(9, (C * D,), "f32"), valid_tokens=_v(10, "valid_tokens"), K=K, C=C, D=D, R=R, last_only=lo, eps=eps, dpp=dpp)
+
+def _b_qsa_q_norm_k_store(in_dt:str) -> UOp:
+  tok, Hi, Di, Nkg, flen = _t("tokens"), _t("H_i", 1, 32), _t("D_i", 64, 256), _t("N_kg", 4), _t("F_len", 1)
+  qs, ks, koff = _t("q_stride", 64), _t("k_stride", 64), _t("k_off", 0)
+  rd, eps, dpp = _t("rope_dim", 0, 256), _t("eps", 0.0, 1.0, dtypes.float32), _t("arch", 9, 12) >= 11
+  return _amd._amd_qsa_q_norm_k_store_kernel(_p(0, (tok, Hi, Di), "f32"), _p(1, (1, Nkg, Di), "f16"), _p(2, (tok, qs), in_dt),
+                                             _p(3, (tok, ks), in_dt), _p(4, (Di,), "f32"), _p(5, (flen, rd.maximum(2)), "f32"),
+                                             start_pos=_v(6, "start_pos"), valid_tokens=_v(7, "valid_tokens"),
+                                             H_i=Hi, D_i=Di, rope_dim=rd, eps=eps, k_off=koff, dpp=dpp)
+
+def _b_qsa_pool_k() -> UOp:
+  Np, Nkg, Di, kp, flen = _t("N_p", 1), _t("N_kg", 4), _t("D_i", 64, 256), _t("kpool", 1, 64), _t("F_len", 1)
+  rd, eps, dpp = _t("rope_dim", 0, 256), _t("eps", 0.0, 1.0, dtypes.float32), _t("arch", 9, 12) >= 11
+  return _amd._amd_qsa_pool_k_kernel(_p(0, (1, Np, Di), "f32"), _p(1, (1, Nkg, Di), "f16"), _p(2, (Di,), "f32"),
+                                     _p(3, (flen, rd.maximum(2)), "f32"), start_pos=_v(4, "start_pos"), valid_tokens=_v(5, "valid_tokens"),
+                                     D_i=Di, kpool=kp, rope_dim=rd, eps=eps, dpp=dpp)
+
+def _b_qsa_sparse_attn() -> UOp:
+  tok, Hkv, G, db, Nkv = _t("tokens"), _t("H_kv", 1, 64), _t("G", 1, 16), _t("d_blks", 1, 8), _t("N_kv", 64)
+  Hi, Di, Np, kp, Kp, C, arch = (_t("H_i", 1, 32), _t("D_i", 64, 256), _t("N_p", 1), _t("kpool", 1, 64),
+                                 _t("K_pools", 1, 4096), _t("C", 1, 64), _t("arch", 9, 12))
+  dpp = arch >= 11
+  H, Dh, sp, vt = Hkv * G, db * 64, _v(5, "start_pos"), _v(6, "valid_tokens")
+  p_out, p_q = _p(0, (1, H, tok, Dh), "f32"), _p(1, (1, H, tok, Dh), "f16")
+  p_kv, p_iq, p_kp = _p(2, (2, 1, Hkv, Nkv, Dh), "f16"), _p(3, (tok, Hi, Di), "f32"), _p(4, (1, Np, Di), "f32")
+  sc, sel = UOp.alloc((tok, Np), dtypes.float32, slot=0), UOp.alloc((tok, Kp), dtypes.int32, slot=1)
+  sp_t, vt_t = _v(2, "start_pos"), _v(3, "valid_tokens")
+  active_p = ((_amd._unbind(sp_t) + _amd._unbind(vt_t).minimum(tok).maximum(1)) // kp).minimum(Np)
+  k_sc = _amd._amd_qsa_scores_kernel(_p(0, (tok, Np), "f32"), _p(1, (tok, Hi, Di), "f32"), _p(2, (1, Np, Di), "f32"),
+                                     start_pos=_v(3, "start_pos"), valid_tokens=_v(4, "valid_tokens"),
+                                     H_i=Hi, D_i=Di, kpool=kp, K_pools=Kp, dpp=dpp)
+  k_tk = _amd._indexer_topk_kernel(_p(0, (tok, Kp), "i32"), _p(1, (tok, Np), "f32"), (active_p > Kp).where(active_p, 0), k_out=Kp, dpp=dpp)
+  cs_done = k_sc.call(sc, p_iq, p_kp, sp, vt)
+  tk_done = k_tk.call(sel, sc.after(cs_done), sp, vt)
+  sel_r = sel.after(tk_done)
+  k_p1 = _amd._amd_qsa_flash_partial_kernel(p_out, None, _p(1, (1, H, tok, Dh), "f16"), _p(2, (2, 1, Hkv, Nkv, Dh), "f16"),
+                                            _p(3, (tok, Kp), "i32"), start_pos=_v(4, "start_pos"), valid_tokens=_v(5, "valid_tokens"),
+                                            H_kv=Hkv, G=G, d_blks=db, kpool=kp, K_pools=Kp, C=UOp.const(1, dtypes.weakint), dpp=dpp)
+  use_wmma = arch.eq(11) & C.eq(1) & (G >= 2) & (G <= 16) & (db >= 2) & (db % 2).eq(0)
+  use_fa_wmma = use_wmma & (tok % 32).eq(0) & (db <= 4) & (Nkv % 32).eq(0)
+  sp_d, vt_d = _v(3, "start_pos"), _v(4, "valid_tokens")
+  vtok_d = _amd._unbind(vt_d).minimum(tok).maximum(1)
+  is_dense_fa = ((_amd._unbind(sp_d) + vtok_d) // kp) <= Kp
+  k_fa = _amd._amd_flash_attention(_p(0, (H, tok, Dh), "f32"), _p(1, (H, tok, Dh), "f16"),
+                                   _p(2, (2, 1, Hkv, Nkv, Dh), "f16"), valid_kv_len=_amd._unbind(sp_d) + vtok_d, q_start=sp_d,
+                                   d_blks=db, rdna4=False, bn_tiles=2, q_len=vtok_d, en=is_dense_fa)
+  sp_w, vt_w = _v(4, "start_pos"), _v(5, "valid_tokens")
+  vtok_w = _amd._unbind(vt_w).minimum(tok).maximum(1)
+  is_dense_w = ((_amd._unbind(sp_w) + vtok_w) // kp) <= Kp
+  k_wmma = _amd._amd_qsa_flash_wmma_kernel(p_out, _p(1, (1, H, tok, Dh), "f16"), _p(2, (2, 1, Hkv, Nkv, Dh), "f16"),
+                                           _p(3, (tok, Kp), "i32"), start_pos=sp_w,
+                                           valid_tokens=(use_fa_wmma & is_dense_w).where(0, vtok_w),
+                                           H_kv=Hkv, G=G, d_blks=db, kpool=kp, K_pools=Kp, skip_zero=True)
+  part, stats = UOp.alloc((1, H, C, Dh), dtypes.half, slot=2), UOp.alloc((1, H, C, 2), dtypes.float32, slot=3)
+  k_pc = _amd._amd_qsa_flash_partial_kernel(_p(0, (1, H, C, Dh), "f16"), _p(1, (1, H, C, 2), "f32"), _p(2, (1, H, tok, Dh), "f16"),
+                                            _p(3, (2, 1, Hkv, Nkv, Dh), "f16"), _p(4, (tok, Kp), "i32"),
+                                            start_pos=_v(5, "start_pos"), valid_tokens=_v(6, "valid_tokens"),
+                                            H_kv=Hkv, G=G, d_blks=db, kpool=kp, K_pools=Kp, C=C, dpp=dpp)
+  k_cb = _amd._amd_qsa_flash_combine_kernel(p_out, _p(1, (1, H, C, Dh), "f16"), _p(2, (1, H, C, 2), "f32"), H=H, D_h=Dh, C=C, dpp=dpp)
+  cp = k_pc.call(part, stats, p_q, p_kv, sel_r, sp, vt)
+  c_fa = k_fa.call(p_out.reshape((H, tok, Dh)), p_q.reshape((H, tok, Dh)), p_kv, sp, vt)
+  k_fa_wmma_pipe = UOp.sink(k_wmma.call(p_out.after(c_fa), p_q, p_kv, sel_r, sp, vt))
+  return UOp(Ops.WHERE, src=(C > 1, UOp.sink(k_cb.call(p_out, part.after(cp), stats.after(cp))),
+                             UOp(Ops.WHERE, src=(use_fa_wmma, k_fa_wmma_pipe,
+                                                 UOp(Ops.WHERE, src=(use_wmma, UOp.sink(k_wmma.call(p_out, p_q, p_kv, sel_r, sp, vt)),
+                                                                     UOp.sink(k_p1.call(p_out, p_q, p_kv, sel_r, sp, vt))))))))
 
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
@@ -435,6 +548,16 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gdn_ab_{dt}": functools.partial(_b_gdn_ab, dt) for dt in ("f16", "f32")},
   "amd_gdn_conv_qknorm": _b_gdn_conv_qknorm,
   **{f"amd_gdn_norm_gate_{dt}": functools.partial(_b_gdn_norm_gate, dt) for dt in ("f16", "f32")},
+  **{f"amd_hc_res_norm_{dt}": functools.partial(_b_hc_res_norm, dt) for dt in ("f16", "f32")},
+  **{f"amd_hc_down_silu_{dt}": functools.partial(_b_hc_down_silu, dt) for dt in ("f16", "f32")},
+  **{f"amd_hc_up_mix_{dt}": functools.partial(_b_hc_up_mix, dt) for dt in ("f16", "f32")},
+  "amd_hc_up_mix_q8": _b_hc_up_mix_q8,
+  "amd_gdn_ba_act": _b_gdn_ba_act,
+  "amd_moe_topk_softmax": _b_moe_topk_softmax,
+  **{f"amd_hc_moe_res_norm_{dt}": functools.partial(_b_hc_moe_res_norm, dt) for dt in ("f16", "f32")},
+  **{f"amd_qsa_q_norm_k_store_{dt}": functools.partial(_b_qsa_q_norm_k_store, dt) for dt in ("f16", "f32")},
+  "amd_qsa_pool_k": _b_qsa_pool_k,
+  "amd_qsa_sparse_attn": _b_qsa_sparse_attn,
 }
 
 def _emit(name:str) -> str:
