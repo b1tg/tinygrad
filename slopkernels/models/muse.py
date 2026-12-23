@@ -1,9 +1,9 @@
 from __future__ import annotations
-from tinygrad import Tensor, TinyJit, UOp, dtypes
+from tinygrad import Tensor, UOp, dtypes
 from tinygrad.helpers import round_up, unwrap
 from tinygrad.llm import ops
 from tinygrad.llm.runner import LLMRunner
-from slopkernels.models.helpers import embed, kv_update, make_lin, prefill_sizes, sample
+from slopkernels.models.helpers import cached_runner, embed, kv_update, make_lin, prefill_sizes, sample
 from slopkernels.specs.ops import apply_rope, rmsnorm, rope_freqs
 from slopkernels.specs.muse import MuseConfig
 
@@ -49,4 +49,5 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     lg = _lin("output.weight", rmsnorm(x[:, -1:], weights["output_norm.weight"], c.norm_eps))[:, 0].to(tokens.device)
     return sample(lg, temperature, c.vocab_size, c.logit_scale, c.logit_softcap)
 
-  return LLMRunner({cs: TinyJit(_step) for cs in (1, *cs_list)}, weights, c.max_context, c.sw, ring)
+  states = {**{f"kv.{i}": kv for i, kv in enumerate(kvs)}, "frq": frq_t}
+  return cached_runner("muse-glimmer", c, cs_list, _step, weights, states, sw=c.sw, ring=ring)

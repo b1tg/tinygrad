@@ -1,21 +1,23 @@
 from __future__ import annotations
 import itertools
-from typing import Callable
+from collections.abc import Callable, Mapping
 from tinygrad import Tensor, UOp
 from tinygrad.helpers import unwrap
 
 class LLMRunner:
-  def __init__(self, jits:dict[int, Callable], weights:dict[str, Tensor], max_context:int, sw:int=0, ring:int=0, recurrent:bool=False):
+  def __init__(self, jits:Mapping[int, Callable], weights:dict[str, Tensor], max_context:int, sw:int=0, ring:int=0, recurrent:bool=False,
+               on_captured:Callable[[], None]|None=None):
     assert 1 in jits, "jits must include decode bucket 1"
-    self.jits, self.weights, self.max_context = jits, weights, max_context
+    self.jits, self.weights, self.max_context = dict(jits), weights, max_context
     self.sw, self.ring, self.recurrent = sw, ring, recurrent
+    self._on_captured = on_captured
     self._buckets = sorted(cs for cs in jits if cs > 1)
     self._cached_tokens: list[int] = []
     self._ring_hwm = 0
 
   def warmup(self, prefill:int=1):
     for cs in (1, *self._buckets):
-      for i in range(2):
+      for i in range(1 if getattr(self.jits[cs], "captured", None) is not None else 2):
         next(self.generate([i] * min(cs, self.max_context - 1), chunk_size=cs))
         self._cached_tokens.clear()
       if prefill != 1 and cs >= prefill: break
@@ -48,6 +50,9 @@ class LLMRunner:
       else: inp = unwrap(out)
       self._ring_hwm = max(self._ring_hwm, start_pos + n_toks)
       out = self.jits[cs](inp.contiguous(), temp, sp).realize()
+      if self._on_captured is not None and all(getattr(j, "captured", None) is not None for j in self.jits.values()):
+        fn, self._on_captured = self._on_captured, None
+        fn()
       start_pos += n_toks
       if start_pos < len(tokens): continue
       tokens.append(tok := int(out.item()))

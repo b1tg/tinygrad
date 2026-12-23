@@ -1,10 +1,10 @@
 from __future__ import annotations
 import functools
-from tinygrad import Tensor, TinyJit, UOp, dtypes
+from tinygrad import Tensor, UOp, dtypes
 from tinygrad.helpers import unwrap
 from tinygrad.llm import ops
 from tinygrad.llm.runner import LLMRunner
-from slopkernels.models.helpers import embed, kv_update, make_lin, prefill_sizes, sample
+from slopkernels.models.helpers import cached_runner, embed, kv_update, make_lin, prefill_sizes, sample
 from slopkernels.specs.ops import apply_rope, rmsnorm, rope_freqs
 from slopkernels.specs.qwen35 import Qwen35Config
 
@@ -77,4 +77,6 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     lg = _lin("output.weight", rmsnorm(x[:, -1:], weights["output_norm.weight"], c.norm_eps))[:, 0].to(tokens.device)
     return sample(lg, temperature, c.vocab_size)
 
-  return LLMRunner({cs: TinyJit(_step) for cs in (1, *cs_list)}, weights, c.max_context, recurrent=any(c.ssm_layers))
+  states = {**{f"kv.{i}": v for i, v in kvs.items()}, **{f"conv.{i}": v for i, v in conv_states.items()},
+            **{f"rec.{i}": v for i, v in rec_states.items()}, "frq": frq_t}
+  return cached_runner("qwen35", c, cs_list, _step, weights, states, recurrent=any(c.ssm_layers))

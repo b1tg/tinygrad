@@ -765,7 +765,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     j1, j4, j8, w = mk(), mk(), mk(), {"w": Tensor.zeros(4, 4, device="CPU").realize()}
     m = LLMRunner({1: j1, 8: j8, 4: j4}, w, max_context=32, sw=4, ring=8)
     self.assertEqual(len(nn.state.get_parameters(m)), 1)
-    for pf, exp in ((0, (2, 0, 0)), (3, (4, 2, 0)), (1, (6, 4, 2))):
+    for pf, exp in ((0, (2, 0, 0)), (3, (3, 2, 0)), (1, (4, 3, 2))):
       m.warmup(pf)
       self.assertEqual((j1.cnt, j4.cnt, j8.cnt), exp)
     toks = list(range(10))
@@ -850,7 +850,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     kv, entries, w_ref = self._make_muse_entries(np.random.default_rng(seed), n_heads=shard, n_kv=n_kv, swa_pat=swa_pat, ctx=ctx)
     cfg = MuseConfig.from_kv(kv, w_ref, max_context=ctx)
     spy, lg_buf = self._spy_logits(muse_mod, cfg.vocab_size)
-    with patch("tinygrad.llm.model.gguf_parse", return_value=(kv, entries)), spy, Context(SLOP=2):
+    with patch("tinygrad.llm.model.gguf_parse", return_value=(kv, entries)), spy, Context(SLOP=2, CACHELEVEL=0):
       model, _ = Transformer.from_gguf("fake.gguf", max_context=ctx, shard=shard)
       prompt = [int(x) for x in np.random.default_rng(7 if shard == 1 else 9).integers(0, cfg.vocab_size, size=plen)]
       got, got_lg = list(prompt), []
@@ -924,7 +924,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
         for k in ("attn_q_norm", "attn_k_norm"): _add_f(p + k + ".weight", (D_h,))
     cfg = Qwen35Config.from_kv(kv, w_ref, max_context=32)
     spy, lg_buf = self._spy_logits(qwen35_mod, V)
-    with patch("tinygrad.llm.model.gguf_parse", return_value=(kv, entries)), spy, Context(SLOP=2):
+    with patch("tinygrad.llm.model.gguf_parse", return_value=(kv, entries)), spy, Context(SLOP=2, CACHELEVEL=0):
       model, _ = Transformer.from_gguf("fake.gguf", max_context=32)
       self.assertTrue(model.recurrent)
       prompt = [int(x) for x in np.random.default_rng(11).integers(0, V, size=5)]
@@ -946,6 +946,31 @@ class TestSlopKernelsUIR(unittest.TestCase):
       np.testing.assert_allclose(got_lg, ref_lg[pos], rtol=2e-2, atol=5e-2)
       self.assertLess(float(ref_lg[pos].max() - ref_lg[pos, tok]), 0.05)
     self.assertTrue(all(j.cnt >= 3 for j in model.jits.values()))
+
+  def test_jit_disk_cache(self):
+    self._require_amd(no_cdna=True)
+    import tempfile
+    from unittest.mock import patch
+    from tinygrad.llm.model import Transformer
+    import slopkernels.models.helpers as mh
+    with tempfile.TemporaryDirectory() as tmpdir, patch.object(mh, "cache_dir", tmpdir):
+      kv, entries, _ = self._make_muse_entries(np.random.default_rng(109), n_heads=1, n_kv=1, swa_pat=(True,), ctx=64)
+      with patch("tinygrad.llm.model.gguf_parse", return_value=(kv, dict(entries))), Context(SLOP=2, CACHELEVEL=2):
+        m1, _ = Transformer.from_gguf("fake.gguf", max_context=64)
+        m1.warmup()
+      files = list((pathlib.Path(tmpdir) / "llm_jits").glob("*.safetensors"))
+      self.assertEqual(len(files), 1)
+      with patch("tinygrad.llm.model.gguf_parse", return_value=(kv, dict(entries))), Context(SLOP=2, CACHELEVEL=2):
+        m2, _ = Transformer.from_gguf("fake.gguf", max_context=64)
+      self.assertTrue(all(j.fxn is None and j.captured is not None for j in m2.jits.values()))
+      m2.warmup()
+      prompt = [int(x) for x in np.random.default_rng(13).integers(0, 60, size=36)]
+      g1, g2 = list(prompt), list(prompt)
+      gen1, gen2 = m1.generate(g1, temperature=0.0), m2.generate(g2, temperature=0.0)
+      for _ in range(3):
+        next(gen1)
+        next(gen2)
+      self.assertEqual(g1, g2)
 
 if __name__ == "__main__":
   unittest.main()
