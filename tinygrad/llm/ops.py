@@ -107,13 +107,21 @@ def linear_dense(weight:Tensor, x:Tensor, *, bias:Tensor|None=None) -> Tensor|No
   if (w := _unview_float(weight)).uop.op is Ops.CAST or w.uop.contiguous_view() is None: return None
   w, xi = w.contiguous(), _unview_float(x)
   ok, tokens = (dtypes.float16, dtypes.bfloat16, dtypes.float32), int(prod(x.shape[:-1]))
-  if w.uop.axis is not None or xi.uop.axis is not None or w.dtype not in ok or xi.dtype not in ok or tokens >= 16: return None
+  if w.uop.axis is not None or xi.uop.axis is not None or w.dtype not in ok or xi.dtype not in ok: return None
   if bias is not None and (bias.uop.axis is not None or bias.dtype not in ok): return None
   out_dt = least_upper_dtype(w.dtype, x.dtype)
-  vc = 4 if in_features % 128 == 0 else 1
-  out = _run_kernel(f"amd_gemv_{w.dtype.name}_f32", (tokens, out_features),
-                    w.device, w, xi.float().reshape(tokens, in_features).contiguous(),
-                    tokens=tokens, out_features=out_features, in_blks=in_features // (32 * vc), val_chunk=vc, arch=target[0])
+  if tokens >= 16:
+    if target[0] != 11 or w.dtype != dtypes.float16 or tokens % 16 != 0 or out_features % 16 != 0: return None
+    mt = 8 if tokens % 128 == 0 and tokens >= 256 else 4 if tokens % 64 == 0 else 2 if tokens % 32 == 0 else 1
+    out = _run_kernel("rdna3_gemm_f16", (tokens, out_features), w.device, w.bitcast(dtypes.uint8).flatten(),
+                      xi.half().reshape(tokens, in_features).contiguous(), _iq_lut(1, w.device), tokens,
+                      qtype=1, m_blks=tokens // (mt * 16), m_tiles=mt, out_features=out_features, in_features=in_features,
+                      raw_bytes=out_features * in_features * 2)
+  else:
+    vc = 4 if in_features % 128 == 0 else 1
+    out = _run_kernel(f"amd_gemv_{w.dtype.name}_f32", (tokens, out_features),
+                      w.device, w, xi.float().reshape(tokens, in_features).contiguous(),
+                      tokens=tokens, out_features=out_features, in_blks=in_features // (32 * vc), val_chunk=vc, arch=target[0])
   if out is None: return None
   return (out if bias is None else out + _unview_float(bias).float()).cast(out_dt).reshape(*x.shape[:-1], out_features)
 

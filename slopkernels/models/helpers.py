@@ -3,7 +3,7 @@ from typing import Callable
 from tinygrad import Tensor, UOp, dtypes
 from tinygrad.helpers import round_up
 from tinygrad.llm import ops
-from tinygrad.llm.gguf import find_packed
+from tinygrad.llm.gguf import find_packed, ggml_data_to_tensor
 from slopkernels.specs.ops import finalize_logits, linear
 
 def prefill_sizes(max_context:int, chunk_sizes:tuple[int, ...]|None) -> tuple[tuple[int, ...], int, int]:
@@ -13,7 +13,13 @@ def prefill_sizes(max_context:int, chunk_sizes:tuple[int, ...]|None) -> tuple[tu
   return cs_list, max_context + max(cs_list, default=1) - 1, round_up(max_context, 64)
 
 def embed(w:Tensor, idx:Tensor) -> Tensor:
-  if w.uop.axis is None: return w[idx]
+  if w.uop.axis is None:
+    if isinstance(idx.numel(), int) and (fp := find_packed(w, int(w.shape[-1]))) is not None:
+      qt, raw = fp
+      rb = int(raw.numel()) // int(w.shape[0])
+      sel = raw.reshape(int(w.shape[0]), rb)[idx].contiguous().flatten()
+      return ggml_data_to_tensor(sel, int(idx.numel()) * int(w.shape[-1]), qt).cast(w.dtype).reshape(*idx.shape, int(w.shape[-1]))
+    return w[idx]
   return (Tensor.arange(w.shape[0]) == idx.unsqueeze(-1)).unsqueeze(-1).where(w, 0).sum(-2, dtype=w.dtype)
 
 def kv_update(cache:Tensor, kv:Tensor, sp:int|UOp, ring:int=0) -> Tensor:

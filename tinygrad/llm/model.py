@@ -1317,7 +1317,7 @@ class Transformer:
     # some models like Llama 3.2 don't have an output.weight, they just tie to the token_embd.weight
     if 'output.weight' not in state_dict: state_dict['output.weight'] = state_dict['token_embd.weight']
     if load_model is not None:
-      m = load_model(arch, kv, state_dict, max_context=max_context)
+      m = load_model(arch, kv, state_dict, max_context=max_context, **({"ple_entry": ple_entry} if ple_entry is not None else {}))
       if realize: Tensor.realize(*(s.replace(s.contiguous()) for s in nn.state.get_parameters(m)))
       return m, kv
 
