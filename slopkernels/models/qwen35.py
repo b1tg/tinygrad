@@ -11,9 +11,11 @@ from slopkernels.specs.qwen35 import Qwen35Config
 
 def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_sizes:tuple[int, ...]|None=None) -> LLMRunner:
   c, dev = Qwen35Config.from_kv(kv, weights, max_context), weights["token_embd.weight"].device
-  weights = {k: (v.float().contiguous() if v.uop.op is Ops.CAST and (v.ndim <= 1 or k.endswith("ssm_conv1d.weight")) else
-                 v.contiguous() if v.uop.op is Ops.CAST and k.endswith(("ssm_alpha.weight", "ssm_beta.weight")) else v)
-             for k, v in weights.items() if not k.startswith("blk.") or int(k.split(".")[1]) < c.n_blk}
+  weights, small_ws = {k: v for k, v in weights.items() if not k.startswith("blk.") or int(k.split(".")[1]) < c.n_blk}, []
+  for k, v in weights.items():
+    if v.uop.op is Ops.CAST and (v.ndim <= 1 or k.endswith(("ssm_conv1d.weight", "ssm_alpha.weight", "ssm_beta.weight"))):
+      weights[k] = v.contiguous() if k.endswith(("ssm_alpha.weight", "ssm_beta.weight")) else v.float().contiguous()
+      small_ws.append(weights[k])
   attn_i = next((i for i in range(c.n_blk) if not c.ssm_layers[i]), None)
   # may exceed c.n_kv_heads when from_gguf repeats K/V weights for shard > n_kv_heads
   n_kv = int(weights[f"blk.{attn_i}.attn_k.weight"].shape[0]) // c.head_dim if attn_i is not None else c.n_kv_heads
@@ -30,27 +32,26 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   conv_states = {i: Tensor.zeros(1, c.conv_kernel - 1, conv_ch, device=dev) for i in range(c.n_blk) if c.ssm_layers[i]}
   rec_states = {i: Tensor.zeros(1, c.n_v_heads, c.head_v_dim, c.head_k_dim, device=dev) for i in range(c.n_blk) if c.ssm_layers[i]}
   frq_t = rope_freqs(c.rope_dim, flen, c.rope_theta, dev)
-  small_ws = [v for k, v in weights.items() if v.ndim <= 1 or k.endswith(("ssm_conv1d.weight", "ssm_alpha.weight", "ssm_beta.weight"))]
   Tensor.realize(*kvs.values(), *conv_states.values(), *rec_states.values(), frq_t, *small_ws)
 
   def _res_norm(x:Tensor, sub:Tensor, w:Tensor, T:int|UOp, T_pad:int, last_only:bool=False) -> tuple[Tensor, Tensor]:
-    if (rn := ops.res_norm(x, sub, w, c.norm_eps, T, out_f16=(T_pad > 1), last_only=last_only)) is not None: return rn
+    out_f16 = T_pad > 1 and not last_only
+    if (rn := ops.res_norm(x, sub, w, c.norm_eps, T, out_f16=out_f16, last_only=last_only)) is not None: return rn
     x = x + sub
     h = rmsnorm(x[:, T - 1:T] if last_only and isinstance(T, UOp) else x[:, -1:] if last_only else x, w, c.norm_eps)
-    return x, h.half().contiguous() if T_pad > 1 and not last_only else h
+    return x, h.half().contiguous() if out_f16 else h
 
   def _step(tokens:Tensor, temperature:Tensor, start_pos:int|UOp) -> Tensor:
     T, T_pad = tokens.shape[1], tokens.max_shape[1]
     symbolic, initial = isinstance(T, UOp), Tensor(start_pos).eq(0)
-    tok_p = tokens.pad_to((1, T_pad)) if symbolic else tokens
-    x = embed(weights["token_embd.weight"], tok_p.to(dev)).float()
+    x = embed(weights["token_embd.weight"], (tokens.pad_to((1, T_pad)) if symbolic else tokens).to(dev)).float()
+    lin_dt = dtypes.half if T_pad > 1 else x.dtype
     h = rmsnorm(x, weights["blk.0.attn_norm.weight"], c.norm_eps)
     if T_pad > 1: h = h.half().contiguous()
     for i in range(c.n_blk):
       p = f"blk.{i}."
       if c.ssm_layers[i]:
-        qkv = _lin(p+"attn_qkv.weight", h)
-        out_gate = _lin(p+"attn_gate.weight", h)
+        qkv, out_gate = _lin(p+"attn_qkv.weight", h), _lin(p+"attn_gate.weight", h)
         ab = ops.gdn_ab(h, weights[p+"ssm_alpha.weight"], weights[p+"ssm_beta.weight"], weights[p+"ssm_dt.bias"], weights[p+"ssm_a"], T)
         if ab is not None: beta, alpha = ab
         else:
@@ -61,24 +62,21 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         cqk = (ops.gdn_conv_qknorm(cs_t, qkv, weights[p+"ssm_conv1d.weight"], start_pos, T,
                                    n_k_heads=c.n_k_heads, n_v_heads=c.n_v_heads, head_dim=c.head_k_dim)
                if c.head_k_dim == c.head_v_dim else None)
-        if cqk is not None:
-          q, k, v = cqk
-          rec_in = rec_states[i]
+        if cqk is not None: q, k, v, rec_in = *cqk, rec_states[i]
         else:
           window = initial.where(0, cs_t).cat(qkv.cast(cs_t.dtype), dim=1).contiguous()
           conv_store = cs_t.uop.store(window[:, T:T + c.conv_kernel - 1].uop)
           cw = weights[p+"ssm_conv1d.weight"].flatten(1)
           conv = functools.reduce(lambda a, b: a + b, (window[:, j:j + T_pad] * cw[:, j] for j in range(c.conv_kernel))).silu()
-          qk, v = conv[:, :, :2 * qd], conv[:, :, 2 * qd:]
-          qk = qk.reshape(1, T_pad, 2, c.n_k_heads, c.head_k_dim).rmsnorm(eps=1e-6 / c.head_k_dim) / c.head_k_dim**0.5
-          q, k = (qk[:, :, 0] * c.head_k_dim**-0.5).transpose(1, 2), qk[:, :, 1].transpose(1, 2)
-          v = v.reshape(1, T_pad, c.n_v_heads, c.head_v_dim).transpose(1, 2)
+          q, k, v = conv.split([qd, qd, vd], dim=-1)
+          q, k = ((z.reshape(1, T_pad, c.n_k_heads, c.head_k_dim).rmsnorm(eps=1e-6 / c.head_k_dim) / c.head_k_dim**0.5).transpose(1, 2)
+                  for z in (q, k))
+          q, v = q * c.head_k_dim**-0.5, v.reshape(1, T_pad, c.n_v_heads, c.head_v_dim).transpose(1, 2)
           rec_in = Tensor(rec_states[i].uop.after(conv_store))
         core = unwrap(ops.gated_delta(q, k, v, beta, alpha, rec_in, start_pos, T))
-        z = ops.gdn_norm_gate(core, out_gate, weights[p+"ssm_norm.weight"], c.norm_eps, T, out_f16=(T_pad > 1))
-        if z is None:
+        if (z := ops.gdn_norm_gate(core, out_gate, weights[p+"ssm_norm.weight"], c.norm_eps, T, out_f16=(T_pad > 1))) is None:
           z = (rmsnorm(core.transpose(1, 2), weights[p+"ssm_norm.weight"], c.norm_eps)
-               * out_gate.reshape(1, T_pad, c.n_v_heads, c.head_v_dim).silu()).cast(dtypes.half if T_pad > 1 else x.dtype).contiguous()
+               * out_gate.reshape(1, T_pad, c.n_v_heads, c.head_v_dim).silu()).cast(lin_dt).contiguous()
         sub = _lin(p+"ssm_out.weight", z.reshape(1, T_pad, -1))
       else:
         qg = _lin(p+"attn_q.weight", h).reshape(1, T_pad, c.n_heads, 2, c.head_dim)
@@ -93,9 +91,9 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         attn = unwrap(ops.flash_attn(q[:, :, :T] if symbolic else q, assigned_kv, (start_pos,), sw=0, causal=True, ring=0))
         attn = attn.transpose(1, 2).reshape(1, T, -1)
         if symbolic: attn = attn.pad_to((1, T_pad, c.n_heads * c.head_dim))
-        sub = _lin(p+"attn_output.weight", (attn * gate.sigmoid()).cast(dtypes.half if T_pad > 1 else x.dtype))
+        sub = _lin(p+"attn_output.weight", (attn * gate.sigmoid()).cast(lin_dt))
       x, h = _res_norm(x, sub, weights[p+"post_attention_norm.weight"], T, T_pad)
-      ff = _lin(p+"ffn_down.weight", (_lin(p+"ffn_gate.weight", h).silu() * _lin(p+"ffn_up.weight", h)).cast(dtypes.half if T_pad > 1 else x.dtype))
+      ff = _lin(p+"ffn_down.weight", (_lin(p+"ffn_gate.weight", h).silu() * _lin(p+"ffn_up.weight", h)).cast(lin_dt))
       if i + 1 < c.n_blk: x, h = _res_norm(x, ff, weights[f"blk.{i+1}.attn_norm.weight"], T, T_pad)
       else: _, h = _res_norm(x, ff, weights["output_norm.weight"], T, T_pad, last_only=True)
 
