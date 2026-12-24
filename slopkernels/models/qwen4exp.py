@@ -102,6 +102,10 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         if iq_w.dtype == dtypes.half and ik_w.dtype == dtypes.half and iq_w.uop.axis is None and ik_w.uop.axis is None:
           weights[p + "indexer.qk_proj.weight"] = iq_w.cat(ik_w, dim=0).contiguous().realize()
           for kk in (p + "indexer.q_proj.weight", p + "indexer.k_proj.weight"): weights.pop(kk)
+    if c.ssm_layers[i] and (wba := weights.get(p + "ssm_beta_alpha.weight")) is not None and wba.uop.axis is None:
+      wb, wa = wba.half().chunk(2, dim=0)
+      weights[p + "ssm_beta.weight"], weights[p + "ssm_alpha.weight"] = wb.contiguous().realize(), wa.contiguous().realize()
+      weights.pop(p + "ssm_beta_alpha.weight")
     if (me := _pair_packed(kge := p + "ffn_gate_exps.weight", kue := p + "ffn_up_exps.weight")) is not None:
       qt, r0, r1, w0, _ = me
       E_n, h_e = int(w0.shape[0]), int(w0.shape[1])
@@ -194,9 +198,11 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       h, di_a = _hc_mix(xn, p+"hc_attn_down_inject.weight", p+"hc_attn_up.weight", T, T_pad)
       if c.ssm_layers[i]:
         qkvg = _lin(p+"attn_qkv_gate.weight", h)
-        ba = _lin(p+"ssm_beta_alpha.weight", h)
-        if (bap := mops.gdn_ba_act(ba, weights[p+"ssm_dt.bias"], weights[p+"ssm_a"], T, H_v=c.num_v_heads)) is not None: beta, alpha = bap
+        if p + "ssm_alpha.weight" in weights and (bap := mops.gdn_ab(h, weights[p+"ssm_alpha.weight"], weights[p+"ssm_beta.weight"],
+                                                                     weights[p+"ssm_dt.bias"], weights[p+"ssm_a"], T)) is not None:
+          beta, alpha = bap
         else:
+          ba = _lin(p+"ssm_beta_alpha.weight", h)
           br, ar = ba.chunk(2, dim=-1)
           beta = br.sigmoid().reshape(1, T_pad, c.num_v_heads).transpose(1, 2).float()
           alpha = ((ar.float() + weights[p+"ssm_dt.bias"]).softplus() * weights[p+"ssm_a"]).reshape(1, T_pad, c.num_v_heads, 1).transpose(1, 2).exp()
@@ -222,31 +228,40 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         sub = _lin(p+"ssm_out.weight", z)
       else:
         q_w, kv_w = 2 * c.n_heads * c.head_dim, n_kv * c.head_dim
+        q_f16: Tensor|None = None
         if p + "attn_qkv.weight" in pad_packed:
           qkv = _lin(p + "attn_qkv.weight", h)
-          qg = qkv[:, :, :q_w].reshape(1, T_pad, c.n_heads, 2, c.head_dim)
-          k = qkv[:, :, q_w:q_w + kv_w].reshape(1, T_pad, n_kv, c.head_dim).transpose(1, 2)
-          v = qkv[:, :, q_w + kv_w:].reshape(1, T_pad, n_kv, c.head_dim).transpose(1, 2)
+          gate = qkv[:, :, :q_w].reshape(1, T_pad, c.n_heads, 2, c.head_dim)[:, :, :, 1, :].reshape(1, T_pad, c.n_heads * c.head_dim)
+          if (qk_kv := mops.qkv_norm_rope_kv(qkv, kvs[i], weights[p+"attn_q_norm.weight"], weights[p+"attn_k_norm.weight"], frq_t, start_pos, T,
+                                             H=c.n_heads, H_kv=n_kv, D_h=c.head_dim, rope_dim=c.rope_dim, eps=c.norm_eps)) is not None:
+            q_f16, assigned_kv_21 = qk_kv
+            assigned_kv = assigned_kv_21.transpose(0, 1)
+          else:
+            q = qkv[:, :, :q_w].reshape(1, T_pad, c.n_heads, 2, c.head_dim)[:, :, :, 0, :].transpose(1, 2)
+            k = qkv[:, :, q_w:q_w + kv_w].reshape(1, T_pad, n_kv, c.head_dim).transpose(1, 2)
+            v = qkv[:, :, q_w + kv_w:].reshape(1, T_pad, n_kv, c.head_dim).transpose(1, 2)
         else:
           qg = _lin(p+"attn_q.weight", h).reshape(1, T_pad, c.n_heads, 2, c.head_dim)
           k = _lin(p+"attn_k.weight", h).reshape(1, T_pad, n_kv, c.head_dim).transpose(1, 2)
           v = _lin(p+"attn_v.weight", h).reshape(1, T_pad, n_kv, c.head_dim).transpose(1, 2)
-        q, gate = qg[:, :, :, 0, :].transpose(1, 2), qg[:, :, :, 1, :].reshape(1, T_pad, c.n_heads * c.head_dim)
-        q, k = rmsnorm(q, weights[p+"attn_q_norm.weight"], c.norm_eps), rmsnorm(k, weights[p+"attn_k_norm.weight"], c.norm_eps)
-        frq = frq_t[start_pos:start_pos + T_pad]
-        q, k = apply_rope(q, frq, interleaved=False), apply_rope(k, frq, interleaved=False)
-        ks, vs = (k[:, :, :T], v[:, :, :T]) if symbolic else (k, v)
-        assigned_kv = kv_update(kvs[i].transpose(0, 1), Tensor.stack(ks, vs, dim=1), start_pos)
+          q, gate = qg[:, :, :, 0, :].transpose(1, 2), qg[:, :, :, 1, :].reshape(1, T_pad, c.n_heads * c.head_dim)
+        if q_f16 is None:
+          q, k = rmsnorm(q, weights[p+"attn_q_norm.weight"], c.norm_eps), rmsnorm(k, weights[p+"attn_k_norm.weight"], c.norm_eps)
+          frq = frq_t[start_pos:start_pos + T_pad]
+          q, k = apply_rope(q, frq, interleaved=False), apply_rope(k, frq, interleaved=False)
+          ks, vs = (k[:, :, :T], v[:, :, :T]) if symbolic else (k, v)
+          assigned_kv = kv_update(kvs[i].transpose(0, 1), Tensor.stack(ks, vs, dim=1), start_pos)
+          assigned_kv_21, q_f16 = assigned_kv.transpose(0, 1), q.half()
         if use_idx:
           if p + "indexer.qk_proj.weight" in weights: iq_in, ik_in = _lin(p+"indexer.qk_proj.weight", h), None
           else: iq_in, ik_in = _lin(p+"indexer.q_proj.weight", h), _lin(p+"indexer.k_proj.weight", h)
-          attn_raw = unwrap(mops.qsa_attn(q.half(), assigned_kv.transpose(0, 1), iq_in, ik_in, kgs[i], kps[i],
+          attn_raw = unwrap(mops.qsa_attn(q_f16, assigned_kv_21, iq_in, ik_in, kgs[i], kps[i],
                                           weights[p+"indexer.q_norm.weight"], weights[p+"indexer.k_norm.weight"], frq_t, start_pos, T,
                                           H_i=c.indexer_n_heads, D_i=c.indexer_head_dim, kpool=kp_i, K_pools=K_pools,
                                           rope_dim=c.rope_dim, eps=c.norm_eps))
           attn = attn_raw.transpose(1, 2).reshape(1, T_pad, -1)
         else:
-          attn = unwrap(ops.flash_attn(q[:, :, :T] if symbolic else q, assigned_kv, (start_pos,), sw=0, causal=True, ring=0))
+          attn = unwrap(ops.flash_attn(q_f16[:, :, :T] if symbolic else q_f16, assigned_kv, (start_pos,), sw=0, causal=True, ring=0))
           attn = attn.transpose(1, 2).reshape(1, T, -1)
           if symbolic: attn = attn.pad_to((1, T_pad, c.n_heads * c.head_dim))
         sub = _lin(p+"attn_output.weight", (attn * gate.sigmoid()).cast(dtypes.half if T_pad > 1 else dtypes.float32))
