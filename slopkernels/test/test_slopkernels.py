@@ -73,6 +73,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
       for node in ast.walk(ast.parse(p.read_text())):
         if isinstance(node, ast.Name): self.assertNotIn(node.id, forbidden_names, f"{p.name} must be pure UOp (found {node.id})")
         elif isinstance(node, ast.ImportFrom):
+          self.assertFalse((node.module or "").startswith(("tinygrad.llm", "slopkernels.models")), f"{p.name} must not import {node.module}")
           for a in node.names: self.assertNotIn(a.name, forbidden_names, f"{p.name} must not import {a.name}")
         elif isinstance(node, ast.Attribute): self.assertNotIn(node.attr, forbidden_attrs, f"{p.name} must not call .{node.attr}()")
     for p in sorted(p for sub in ("models", "specs") for p in (pkg_dir / sub).rglob("*.py")):

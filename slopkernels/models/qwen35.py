@@ -5,6 +5,7 @@ from tinygrad.helpers import unwrap
 from tinygrad.llm import ops
 from tinygrad.llm.runner import LLMRunner
 from tinygrad.uop.ops import Ops
+from slopkernels.models import ops as mops
 from slopkernels.models.helpers import embed, kv_update, make_lin, prefill_sizes, sample
 from slopkernels.specs.ops import apply_rope, rmsnorm, rope_freqs
 from slopkernels.specs.qwen35 import Qwen35Config
@@ -36,7 +37,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
 
   def _res_norm(x:Tensor, sub:Tensor, w:Tensor, T:int|UOp, T_pad:int, last_only:bool=False) -> tuple[Tensor, Tensor]:
     out_f16 = T_pad > 1 and not last_only
-    if (rn := ops.res_norm(x, sub, w, c.norm_eps, T, out_f16=out_f16, last_only=last_only)) is not None: return rn
+    if (rn := mops.res_norm(x, sub, w, c.norm_eps, T, out_f16=out_f16, last_only=last_only)) is not None: return rn
     x = x + sub
     h = rmsnorm(x[:, T - 1:T] if last_only and isinstance(T, UOp) else x[:, -1:] if last_only else x, w, c.norm_eps)
     return x, h.half().contiguous() if out_f16 else h
@@ -52,15 +53,15 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       p = f"blk.{i}."
       if c.ssm_layers[i]:
         qkv, out_gate = _lin(p+"attn_qkv.weight", h), _lin(p+"attn_gate.weight", h)
-        ab = ops.gdn_ab(h, weights[p+"ssm_alpha.weight"], weights[p+"ssm_beta.weight"], weights[p+"ssm_dt.bias"], weights[p+"ssm_a"], T)
+        ab = mops.gdn_ab(h, weights[p+"ssm_alpha.weight"], weights[p+"ssm_beta.weight"], weights[p+"ssm_dt.bias"], weights[p+"ssm_a"], T)
         if ab is not None: beta, alpha = ab
         else:
           beta = _lin(p+"ssm_beta.weight", h).sigmoid().reshape(1, T_pad, c.n_v_heads).transpose(1, 2).float()
           alpha = ((_lin(p+"ssm_alpha.weight", h).float() + weights[p+"ssm_dt.bias"].float()).softplus()
                    * weights[p+"ssm_a"].float()).reshape(1, T_pad, c.n_v_heads, 1).transpose(1, 2).exp()
         cs_t = conv_states[i]
-        cqk = (ops.gdn_conv_qknorm(cs_t, qkv, weights[p+"ssm_conv1d.weight"], start_pos, T,
-                                   n_k_heads=c.n_k_heads, n_v_heads=c.n_v_heads, head_dim=c.head_k_dim)
+        cqk = (mops.gdn_conv_qknorm(cs_t, qkv, weights[p+"ssm_conv1d.weight"], start_pos, T,
+                                    n_k_heads=c.n_k_heads, n_v_heads=c.n_v_heads, head_dim=c.head_k_dim)
                if c.head_k_dim == c.head_v_dim else None)
         if cqk is not None: q, k, v, rec_in = *cqk, rec_states[i]
         else:
@@ -74,7 +75,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
           q, v = q * c.head_k_dim**-0.5, v.reshape(1, T_pad, c.n_v_heads, c.head_v_dim).transpose(1, 2)
           rec_in = Tensor(rec_states[i].uop.after(conv_store))
         core = unwrap(ops.gated_delta(q, k, v, beta, alpha, rec_in, start_pos, T))
-        if (z := ops.gdn_norm_gate(core, out_gate, weights[p+"ssm_norm.weight"], c.norm_eps, T, out_f16=(T_pad > 1))) is None:
+        if (z := mops.gdn_norm_gate(core, out_gate, weights[p+"ssm_norm.weight"], c.norm_eps, T, out_f16=(T_pad > 1))) is None:
           z = (rmsnorm(core.transpose(1, 2), weights[p+"ssm_norm.weight"], c.norm_eps)
                * out_gate.reshape(1, T_pad, c.n_v_heads, c.head_v_dim).silu()).cast(lin_dt).contiguous()
         sub = _lin(p+"ssm_out.weight", z.reshape(1, T_pad, -1))
