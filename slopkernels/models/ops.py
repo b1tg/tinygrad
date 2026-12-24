@@ -102,13 +102,18 @@ def hc_up_mix(up:Tensor, xn:Tensor, T:int|UOp, *, C:int, D:int, out_f16:bool=Fal
             tokens=T_pad, C=C, D=D)
   return None if o is None else o.reshape(1, T_pad, D)
 
-def gdn_ba_act(ba:Tensor, dt_bias:Tensor, ssm_a:Tensor, T:int|UOp, *, H_v:int) -> tuple[Tensor, Tensor]|None:
-  if amd_target(ba.device) is None or not isinstance(ba.numel(), int) or any(t.uop.axis is not None for t in (ba, dt_bias, ssm_a)): return None
-  T_pad = int(ba.shape[1])
-  res = run_multi("amd_gdn_ba_act", (((1, H_v, T_pad), dtypes.float32), ((1, H_v, T_pad, 1), dtypes.float32)), ba.device,
-                  ba.reshape(T_pad, 2 * H_v).float().contiguous(), dt_bias.float().contiguous(), ssm_a.float().contiguous(), T,
-                  tokens=T_pad, H_v=H_v)
-  return None if res is None else (res[0], res[1])
+def qkv_norm_rope_kv(qkv:Tensor, kv_cache:Tensor, w_q:Tensor, w_k:Tensor, freqs:Tensor, sp:int|UOp, T:int|UOp, *,
+                     H:int, H_kv:int, D_h:int, rope_dim:int, eps:float) -> tuple[Tensor, Tensor]|None:
+  if not ((target := amd_target(qkv.device)) is not None and isinstance(qkv.numel(), int) and D_h % 64 == 0
+          and all(t.uop.axis is None for t in (qkv, kv_cache, w_q, w_k, freqs))): return None
+  T_pad, N_kv, flen = int(qkv.shape[1]), int(kv_cache.shape[3]), int(freqs.shape[0])
+  if (kern := _get_kernel("amd_qkv_norm_rope_kv", tokens=T_pad, H=H, H_kv=H_kv, D_h=D_h, N_kv=N_kv, F_len=flen,
+                          rope_dim=rope_dim, eps=eps, arch=target[0])) is None: return None
+  q_buf = UOp.alloc((1, H, T_pad, D_h), dtypes.half, device=qkv.device)
+  sp_u, t_u = (UOp.const(sp) if isinstance(sp, int) else sp), (UOp.const(T) if isinstance(T, int) else T)
+  call = kern.call(q_buf, kv_cache.uop, qkv.reshape(T_pad, -1).float().contiguous().uop,
+                   w_q.float().contiguous().uop, w_k.float().contiguous().uop, freqs.float().contiguous().uop, sp_u, t_u)
+  return Tensor(q_buf.after(call)), Tensor(kv_cache.uop.after(call))
 
 def moe_topk_softmax(logits:Tensor, T:int|UOp, *, K:int) -> tuple[Tensor, Tensor]|None:
   if (target := amd_target(logits.device)) is None or logits.uop.axis is not None or not isinstance(logits.numel(), int): return None

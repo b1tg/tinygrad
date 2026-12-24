@@ -78,7 +78,9 @@ def _b_qgemv() -> UOp:
   def expert(row:UOp) -> UOp: return p_sel[row].cast(dtypes.weakint) - UOp.range(nd, 10, AxisType.DEVICE) * local_experts
   r3_1t = arch.eq(11) & is_moe.logical_not() & gr.eq(0) & tok.eq(1) & (inf < 12288)
   r3_w2 = r3_1t & (qt.eq(_gguf.IQ4_XS) | qt.eq(_gguf.Q5_K) | qt.eq(_gguf.Q4_K)) & (inf >= 4096) & (outf >= 2048) & (outf % 2).eq(0)
-  w1 = (inf <= 1024) | (is_moe.logical_not() & tok.eq(1) & (outf <= 1024) & (inf <= 5120)) | (is_moe & (tok >= 16) & (inf <= 2048))
+  w1 = ((inf <= 1024) | (is_moe.logical_not() & tok.eq(1) & (
+    ((outf <= 1024) & (inf <= 5120) & qt.ne(_gguf.Q8_0)) | (qt.eq(_gguf.Q8_0) & (outf >= 2048) & inf.eq(4096)))) |
+    (is_moe & (tok >= 16) & (inf <= 2048)))
   is_rpw2 = _gguf._qswitch(qt, [(q, UOp.const(q in _gguf._RPW2_QUANTS, dtypes.bool)) for q in _gguf.QUANT_NAMES])
   rpw_dec = (r3_w2.logical_not() & (is_rpw2 | (is_moe.logical_not() & tok.eq(1) & (inf >= 12288)))).where(
     (inf <= 1024).where((is_moe & is_rpw2 & (outf % 4).eq(0)).where(4, 1), (outf % 2).eq(0).where(2, 1)), 1)
@@ -127,10 +129,12 @@ def _b_qgemv() -> UOp:
   use_r3_lg = (inf % 128).eq(0) & (tok >= ne_safe * 48)
   r3_bm32_lo = (qt.eq(_gguf.Q4_K) | qt.eq(_gguf.Q5_K) | qt.eq(_gguf.MXFP4)).where(ne_safe * 8, ne_safe * 12)
   use_r3_bm32 = (inf % 128).eq(0) & use_r3_lg.logical_not() & (tok >= r3_bm32_lo)
-  use_r3_bn128 = use_r3_bm32 & (outf >= 1024) & (outf % 128).eq(0) & ((tok // 32).maximum(ne_safe) * (outf // 128) >= 256)
-  wm_r3m = (use_r3_lg | (use_r3_bm32 & use_r3_bn128.logical_not())).where(2, 1)
-  wn_r3m = (use_r3_bm32 & use_r3_bn128.logical_not()).where(2, 4)
-  tm_r3m, tn_r3m = (use_r3_lg | use_r3_bn128).where(2, 1), use_r3_bm32.where(2, 1)
+  use_r3_bn128 = use_r3_bm32 & is_r3_iq3.logical_not() & (outf >= 1024) & (outf % 128).eq(0) & ((tok // 32).maximum(ne_safe) * (outf // 128) >= 256)
+  use_r3_iq3_bm32 = use_r3_bm32 & is_r3_iq3
+  wm_r3m = (use_r3_lg | (use_r3_bm32 & use_r3_bn128.logical_not() & use_r3_iq3_bm32.logical_not())).where(2, 1)
+  wn_r3m = (use_r3_bm32 & use_r3_bn128.logical_not() & use_r3_iq3_bm32.logical_not()).where(2, 4)
+  tm_r3m = (use_r3_lg | use_r3_bn128 | use_r3_iq3_bm32).where(2, 1)
+  tn_r3m = (use_r3_bm32 & use_r3_iq3_bm32.logical_not()).where(2, 1)
   bm_r3m = wm_r3m * tm_r3m * 16
   bk_r3m = ((inf % 128).eq(0) & use_r3_lg.logical_not() & use_r3_bm32.logical_not() & is_r3_iq3.logical_not()).where(128, 64)
   tm_cdna = (tok >= ne_safe * 12).where(2, 1)
@@ -202,6 +206,8 @@ def _b_gemm(kg:int, ln:int) -> UOp:
     use_w4 = (tok % 16).eq(0) & (inf >= 256) & (inf % 256).eq(0) & ((tok <= 32) | ((tok * outf) <= 128 * 1024))
     use_w8 = use_w4 & tok.eq(16) & (inf >= 2048)
     use_w2 = c_lg.logical_not() & (tok >= 128) & (tok % 64).eq(0) & (outf % 64).eq(0) & (inf >= 8192) & (inf % 128).eq(0) & (outf > 4096)
+    use_w2_md = (c_lg.logical_not() & c_md & use_w4.logical_not() & use_w2.logical_not()
+                 & (outf <= 512) & (inf >= 4096) & (inf % 512).eq(0) & qt.ne(_gguf.IQ1_S))
     use_wk = use_w4 | use_w2
     wm = use_wk.where(1, c_lg.where(4, c_md.where(2, 1)))
     wn = use_wk.where(use_w4.where(1, 2), c_wn2.where(2, 1))
@@ -209,10 +215,10 @@ def _b_gemm(kg:int, ln:int) -> UOp:
     tn = use_wk.where(use_w4.where(1, 2), c_lg.where(4, c_md.where(2, 1)))
     is_r3_fast = _gguf._qswitch(qt, [(_gguf.F16, UOp.const(True, dtypes.bool))] +
                                 [(q, UOp.const(q in _gguf._R3_FAST_B_QUANTS, dtypes.bool)) for q in _gguf.QUANT_NAMES])
-    bk = use_wk.where(use_w4.where(256, 128), c_lg.where(
+    bk = (use_w4 | use_w2_md).where(256, use_w2.where(128, c_lg.where(
       ((inf % 128).eq(0) & (tok >= 256) & is_r3_fast & qt.ne(_gguf.IQ1_S)).where(128, 64),
-      c_md.where((inf % 128).eq(0).where(128, 64), (inf % 64).eq(0).where(64, 32))))
-    wk = use_wk.where(use_w8.where(8, use_w4.where(4, 2)), 1)
+      c_md.where((inf % 128).eq(0).where(128, 64), (inf % 64).eq(0).where(64, 32)))))
+    wk = use_w8.where(8, use_w4.where(4, (use_w2 | use_w2_md).where(2, 1)))
     bm_r3 = wm * tm * 16
     return _gguf._rdna3_gemm_2d_kernel(p_out, p_raw, p_x, p_grid, m_blks=(vtok + bm_r3 - 1) // bm_r3, n_blks=outf // (wn * tn * 16),
                                        wm=wm, wn=wn, tm=tm, tn=tn, bk=bk, out_features=outf, in_features=inf, ggml_type=qt, wk=wk)
@@ -441,10 +447,13 @@ def _b_hc_up_mix(out_dt:str) -> UOp:
   return _amd._amd_hc_up_mix_kernel(_p(0, (tok, D), out_dt), _p(1, (tok, C * D), "f32"), _p(2, (tok, C * D), out_dt),
                                     valid_tokens=_v(3, "valid_tokens"), C=C, D=D)
 
-def _b_gdn_ba_act() -> UOp:
-  tok, hv = _t("tokens"), _t("H_v", 1, 256)
-  return _amd._amd_gdn_ba_act_kernel(_p(0, (1, hv, tok), "f32"), _p(1, (1, hv, tok, 1), "f32"), _p(2, (tok, 2 * hv), "f32"),
-                                     _p(3, (hv,), "f32"), _p(4, (hv,), "f32"), valid_tokens=_v(5, "valid_tokens"), H_v=hv)
+def _b_qkv_norm_rope_kv() -> UOp:
+  tok, H, Hkv, Dh, Nkv, flen = _t("tokens"), _t("H", 1, 256), _t("H_kv", 1, 64), _t("D_h", 64, 512), _t("N_kv", 64), _t("F_len", 1)
+  rd, eps, dpp = _t("rope_dim", 0, 256), _t("eps", 0.0, 1.0, dtypes.float32), _t("arch", 9, 12) >= 11
+  return _amd._amd_qkv_norm_rope_kv_kernel(_p(0, (1, H, tok, Dh), "f16"), _p(1, (2, 1, Hkv, Nkv, Dh), "f16"),
+                                           _p(2, (tok, (2 * H + 2 * Hkv) * Dh), "f32"), _p(3, (Dh,), "f32"), _p(4, (Dh,), "f32"),
+                                           _p(5, (flen, rd.maximum(2)), "f32"), start_pos=_v(6, "start_pos"), valid_tokens=_v(7, "valid_tokens"),
+                                           H=H, H_kv=Hkv, D_h=Dh, rope_dim=rd, eps=eps, dpp=dpp)
 
 def _b_moe_topk_softmax() -> UOp:
   tok, E, K, dpp = _t("tokens"), _t("E", 2, 1024), _t("K", 1, 32), _t("arch", 9, 12) >= 11
@@ -552,7 +561,7 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_hc_down_silu_{dt}": functools.partial(_b_hc_down_silu, dt) for dt in ("f16", "f32")},
   **{f"amd_hc_up_mix_{dt}": functools.partial(_b_hc_up_mix, dt) for dt in ("f16", "f32")},
   "amd_hc_up_mix_q8": _b_hc_up_mix_q8,
-  "amd_gdn_ba_act": _b_gdn_ba_act,
+  "amd_qkv_norm_rope_kv": _b_qkv_norm_rope_kv,
   "amd_moe_topk_softmax": _b_moe_topk_softmax,
   **{f"amd_hc_moe_res_norm_{dt}": functools.partial(_b_hc_moe_res_norm, dt) for dt in ("f16", "f32")},
   **{f"amd_qsa_q_norm_k_store_{dt}": functools.partial(_b_qsa_q_norm_k_store, dt) for dt in ("f16", "f32")},
