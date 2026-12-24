@@ -3,7 +3,7 @@ import functools, math, pathlib
 from collections.abc import Callable
 from dataclasses import replace
 from tinygrad import Context, Device, Tensor, UOp, dtypes
-from tinygrad.dtype import least_upper_dtype
+from tinygrad.dtype import DType, least_upper_dtype
 from tinygrad.helpers import SLOP, ceildiv, prod
 from tinygrad.llm.gguf import QUANT_SIZES
 from tinygrad.renderer.cstyle import HIPRenderer
@@ -47,6 +47,13 @@ def _run_kernel(name:str, out_shape:tuple[int, ...], device:str|tuple[str, ...]|
   call_args = (UOp.const(0) if i not in used else a.uop if isinstance(a, Tensor) else UOp.const(a) if isinstance(a, int) else a
                for i, a in enumerate(args, 1))
   return Tensor(out.after(kern.call(out, *call_args)))
+
+def _run_kernels(name:str, outs:tuple[tuple[tuple[int, ...], DType], ...], device:str|tuple[str, ...]|None,
+                 *args:Tensor|UOp|int, **params:int|float) -> tuple[Tensor, ...]|None:
+  if (kern := _get_kernel(name, **params)) is None: return None
+  bufs = tuple(UOp.alloc(sh, dt, device=device) for sh, dt in outs)
+  call = kern.call(*bufs, *(a.uop if isinstance(a, Tensor) else UOp.const(a) if isinstance(a, int) else a for a in args))
+  return tuple(Tensor(b.after(call)) for b in bufs)
 
 @functools.cache
 def _iq_lut(t:int, dev:str|tuple[str, ...]) -> UOp:
@@ -232,13 +239,14 @@ def rel_flash_attn(q:Tensor, ckv:Tensor, rel:Tensor, sink:Tensor, sp:int|UOp, T:
 
 def gated_delta(q:Tensor, k:Tensor, v:Tensor, beta:Tensor, alpha:Tensor, state_dep:Tensor, pos:int|UOp, T:int|UOp) -> Tensor|None:
   if q.uop.axis is not None or state_dep.uop.axis is not None or (target := amd_target(q.device)) is None: return None
-  B, heads, T_pad, head_k_dim, head_v_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2]), int(q.shape[3]), int(v.shape[3])
-  if not (head_k_dim % 32 == 0 and 32 <= head_k_dim <= 256 and head_v_dim % 4 == 0): return None
+  B, heads, k_heads, T_pad = int(v.shape[0]), int(v.shape[1]), int(q.shape[1]), int(q.shape[2])
+  head_k_dim, head_v_dim = int(q.shape[3]), int(v.shape[3])
+  if not (heads % k_heads == 0 and head_k_dim % 32 == 0 and 32 <= head_k_dim <= 256 and head_v_dim % 4 == 0): return None
   alpha_k = head_k_dim if (alpha.ndim == 4 and int(alpha.shape[-1]) == head_k_dim) else 1
   alpha_in = alpha.reshape(B, heads, T_pad, alpha_k).contiguous()
   return _run_kernel("amd_gated_delta", (B, heads, T_pad, head_v_dim), q.device,
                      q.contiguous(), k.contiguous(), v.contiguous(), beta.contiguous(), alpha_in, state_dep, pos, T,
-                     batch=B, heads=heads, tokens=T_pad, v_tiles=head_v_dim // 4,
+                     batch=B, heads=heads, k_heads=k_heads, tokens=T_pad, v_tiles=head_v_dim // 4,
                      k_blks=head_k_dim // 32, alpha_k=alpha_k, arch=target[0])
 
 def compressed_attn(q_b:Tensor, kw:Tensor, kp:Tensor|None, mask:Tensor|None, sinks:Tensor, freqs:Tensor,
@@ -260,3 +268,52 @@ def compressed_attn(q_b:Tensor, kw:Tensor, kp:Tensor|None, mask:Tensor|None, sin
                   B=B, H=H, D=D, S=sw, S_win=int(kw.shape[1]), P=int(kp_in.shape[1]), K_sel=int(p_in.shape[-1]),
                   ratio=ratio, use_idx=int(use_idx), C=C, F_len=int(freqs.shape[0]), rope_dim=rope_dim)
   return None if o is None else o.unsqueeze(1)
+
+def res_norm(x:Tensor, sub:Tensor, w:Tensor, eps:float, T:int|UOp, *, out_f16:bool=False, last_only:bool=False) -> tuple[Tensor, Tensor]|None:
+  if (target := amd_target(x.device)) is None or x.ndim != 3 or int(x.shape[0]) != 1: return None
+  if any(t.uop.axis is not None for t in (x, sub, w)) or not isinstance(x.numel(), int): return None
+  T_pad, D = int(x.shape[1]), int(x.shape[2])
+  if D % 4 != 0: return None
+  h_rows, h_dt = (1 if last_only else T_pad), (dtypes.half if out_f16 and not last_only else dtypes.float32)
+  res = _run_kernels(f"amd_res_norm_{'f16' if h_dt == dtypes.half else 'f32'}", (((h_rows, D), dtypes.float32), ((h_rows, D), h_dt)), x.device,
+                     x.reshape(T_pad, D).float().contiguous(), sub.reshape(T_pad, D).float().contiguous(), w.float().contiguous(), T,
+                     tokens=T_pad, dim=D, last_only=int(last_only), eps=eps, arch=target[0])
+  return None if res is None else (res[0].reshape(1, h_rows, D), res[1].reshape(1, h_rows, D))
+
+def gdn_ab(x:Tensor, w_alpha:Tensor, w_beta:Tensor, dt_bias:Tensor, ssm_a:Tensor, T:int|UOp) -> tuple[Tensor, Tensor]|None:
+  if (target := amd_target(x.device)) is None or x.ndim != 3 or int(x.shape[0]) != 1: return None
+  if any(t.uop.axis is not None for t in (x, w_alpha, w_beta, dt_bias, ssm_a)) or not isinstance(x.numel(), int): return None
+  T_pad, D, H_v = int(x.shape[1]), int(x.shape[2]), int(w_alpha.shape[0])
+  if D % 8 != 0 or x.dtype not in (dtypes.half, dtypes.float32): return None
+  outs = (((1, H_v, T_pad), dtypes.float32), ((1, H_v, T_pad, 1), dtypes.float32))
+  res = _run_kernels(f"amd_gdn_ab_{'f16' if x.dtype == dtypes.half else 'f32'}", outs,
+                     x.device, x.reshape(T_pad, D).contiguous(), w_alpha.half().contiguous(), w_beta.half().contiguous(),
+                     dt_bias.float().contiguous(), ssm_a.float().contiguous(), T, tokens=T_pad, H_v=H_v, D=D, arch=target[0])
+  return None if res is None else (res[0], res[1])
+
+def gdn_conv_qknorm(conv_state:Tensor, qkv:Tensor, conv_w:Tensor, pos:int|UOp, T:int|UOp, *,
+                    n_k_heads:int, n_v_heads:int, head_dim:int) -> tuple[Tensor, Tensor, Tensor]|None:
+  if (target := amd_target(qkv.device)) is None or qkv.ndim != 3 or int(qkv.shape[0]) != 1: return None
+  if any(t.uop.axis is not None for t in (conv_state, qkv, conv_w)) or not isinstance(qkv.numel(), int): return None
+  T_pad, qkv_stride, K_conv = int(qkv.shape[1]), int(qkv.shape[2]), int(conv_w.shape[-1])
+  if head_dim % 32 != 0 or not (32 <= head_dim <= 256) or not (2 <= K_conv <= 16): return None
+  res = _run_kernels("amd_gdn_conv_qknorm",
+                     (((1, n_k_heads, T_pad, head_dim), dtypes.float32), ((1, n_k_heads, T_pad, head_dim), dtypes.float32),
+                      ((1, n_v_heads, T_pad, head_dim), dtypes.float32)), qkv.device,
+                     conv_state, qkv.reshape(T_pad, qkv_stride).float().contiguous(), conv_w.flatten(1).float().contiguous(), pos, T,
+                     tokens=T_pad, H_k=n_k_heads, H_v=n_v_heads, D_h=head_dim, K_conv=K_conv, qkv_stride=qkv_stride, arch=target[0])
+  return None if res is None else (res[0], res[1], res[2])
+
+def gdn_norm_gate(core:Tensor, out_gate:Tensor, w_norm:Tensor, eps:float, T:int|UOp, *,
+                  out_f16:bool=False, silu_gate:bool=True, gate_off:int=0) -> Tensor|None:
+  if (target := amd_target(core.device)) is None or core.ndim != 4 or int(core.shape[0]) != 1: return None
+  if any(t.uop.axis is not None for t in (core, out_gate, w_norm)) or not isinstance(core.numel(), int): return None
+  H_v, T_pad, D_v = int(core.shape[1]), int(core.shape[2]), int(core.shape[3])
+  if D_v % 32 != 0 or not (32 <= D_v <= 256): return None
+  og = out_gate.reshape(T_pad, -1).float().contiguous()
+  z_dt = dtypes.half if out_f16 else dtypes.float32
+  o = _run_kernel(f"amd_gdn_norm_gate_{'f16' if out_f16 else 'f32'}", (T_pad, H_v * D_v), core.device,
+                  core.float().contiguous(), og, w_norm.float().contiguous(), T, dtype=z_dt,
+                  tokens=T_pad, H_v=H_v, D_v=D_v, gate_stride=int(og.shape[1]), gate_off=gate_off,
+                  eps=eps, silu_gate=int(silu_gate), arch=target[0])
+  return None if o is None else o.reshape(1, T_pad, H_v * D_v)

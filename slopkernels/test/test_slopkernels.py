@@ -223,7 +223,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
       st = _rt(init.copy())
       out_r, st_r = _gdn_ref(q, k, v, b, a, init, sp)
       got = _krun("amd_gated_delta", (1, 2, 4, 8), dev, *args, st, UOp.const(sp), UOp.const(4),
-                  batch=1, heads=2, tokens=4, v_tiles=2, k_blks=1, alpha_k=1, arch=tgt[0]).numpy()
+                  batch=1, heads=2, k_heads=2, tokens=4, v_tiles=2, k_blks=1, alpha_k=1, arch=tgt[0]).numpy()
       np.testing.assert_allclose(got, out_r, rtol=2e-4, atol=2e-6)
       np.testing.assert_allclose(st.numpy(), st_r, rtol=2e-4, atol=2e-6)
     hc_args = (_rt(rng.normal(0, 0.2, (2, 24)).astype(np.float32)), _rt(rng.standard_normal((2, 128)).astype(np.float32)),
@@ -435,7 +435,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     st = _rt(s0.copy())
     out_r, st_r = _gdn_ref(q, k, v, b, a, s0, 1)
     got = _krun("amd_gated_delta", (1, 1, 16, 32), dev, *(_rt(x) for x in (q, k, v, b, a)), st, UOp.const(1), UOp.const(16),
-                batch=1, heads=1, tokens=16, v_tiles=8, k_blks=6, alpha_k=ak, arch=tgt[0]).numpy()
+                batch=1, heads=1, k_heads=1, tokens=16, v_tiles=8, k_blks=6, alpha_k=ak, arch=tgt[0]).numpy()
     np.testing.assert_allclose(got, out_r, rtol=2e-3, atol=2e-4)
     np.testing.assert_allclose(st.numpy(), st_r, rtol=2e-3, atol=2e-4)
 
@@ -467,7 +467,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
       st = _rt(s0.copy())
       out_r, st_r = _gdn_ref(qg, kg, vg, bg, ag, s0, sp)
       got = _krun("amd_gated_delta", (1, 1, 16, 16), dev, *gargs, st, sp_v.bind(sp), UOp.const(16),
-                  batch=1, heads=1, tokens=16, v_tiles=4, k_blks=2, alpha_k=1, arch=tgt[0]).numpy()
+                  batch=1, heads=1, k_heads=1, tokens=16, v_tiles=4, k_blks=2, alpha_k=1, arch=tgt[0]).numpy()
       np.testing.assert_allclose(got, out_r, rtol=2e-3, atol=2e-4)
       np.testing.assert_allclose(st.numpy(), st_r, rtol=2e-3, atol=2e-4)
 
@@ -891,7 +891,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     from slopkernels.models import qwen35 as qwen35_mod
     from slopkernels.specs.qwen35 import Qwen35Config, qwen35_spec
     rng = np.random.default_rng(301)
-    D, H, H_kv, D_h, R_d, V, PV, K_c, H_k, H_v, D_k, D_v = 64, 1, 1, 64, 32, 60, 64, 4, 1, 1, 32, 32
+    D, H, H_kv, D_h, R_d, V, PV, K_c, H_k, H_v, D_k, D_v = 64, 1, 1, 64, 32, 60, 64, 4, 2, 4, 32, 32
     conv_ch = 2 * H_k * D_k + H_v * D_v
     kv = {"general.architecture": "qwen35", "qwen35.block_count": 2, "qwen35.embedding_length": D, "qwen35.feed_forward_length": D,
           "qwen35.attention.head_count": H, "qwen35.attention.head_count_kv": H_kv, "qwen35.attention.key_length": D_h,

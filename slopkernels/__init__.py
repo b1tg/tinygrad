@@ -76,18 +76,20 @@ def _b_qgemv() -> UOp:
   expert_bytes = outf * inf * _gguf._qsize(qt) // 256
   local_experts = (rb // expert_bytes).maximum(1)
   def expert(row:UOp) -> UOp: return p_sel[row].cast(dtypes.weakint) - UOp.range(nd, 10, AxisType.DEVICE) * local_experts
+  r3_1t = arch.eq(11) & is_moe.logical_not() & gr.eq(0) & tok.eq(1) & (inf < 12288)
+  r3_w2 = r3_1t & (qt.eq(_gguf.IQ4_XS) | qt.eq(_gguf.Q5_K) | qt.eq(_gguf.Q4_K)) & (inf >= 4096) & (outf >= 2048) & (outf % 2).eq(0)
   w1 = (inf <= 1024) | (is_moe.logical_not() & tok.eq(1) & (outf <= 1024) & (inf <= 5120)) | (is_moe & (tok >= 16) & (inf <= 2048))
   is_rpw2 = _gguf._qswitch(qt, [(q, UOp.const(q in _gguf._RPW2_QUANTS, dtypes.bool)) for q in _gguf.QUANT_NAMES])
-  rpw_dec = (is_rpw2 | (is_moe.logical_not() & tok.eq(1) & (inf >= 12288))).where(
+  rpw_dec = (r3_w2.logical_not() & (is_rpw2 | (is_moe.logical_not() & tok.eq(1) & (inf >= 12288)))).where(
     (inf <= 1024).where(1, (outf % 2).eq(0).where(2, 1)), 1)
   rpw_pre = ((tok <= 32) | (outf % 4).ne(0)).where((outf % 2).eq(0).where(2, 1), 4)
   rpw = (is_moe & (tok >= 16)).where(rpw_pre, rpw_dec)
-  wk_cap = (is_moe & (tok >= 16)).where(4, rpw_dec.eq(2).where(8, 16))
+  wk_cap = (is_moe & (tok >= 16)).where(4, (rpw_dec.eq(2) | r3_w2).where(8, 16))
   def _gate(row:UOp, base:UOp, q:int, isz:int) -> UOp:
     return base + is_moe.where(expert(row).maximum(0).minimum(local_experts - 1), 0) * (outf * inf * (_gguf.QUANT_SIZES[q] // isz) // 256)
   k_direct = _gguf._direct_gemv_body(
-    p_out, p_raw, p_x, (p_grid,), outf, inf, qt, rpw=rpw, wk_cap=wk_cap, w1_cond=w1,
-    lds_grid=True, group_rows=gr, gate=_gate, dpp=(arch >= 11),
+    p_out, p_raw, p_x, (p_grid,), outf, inf, qt, rpw=rpw, wk_cap=wk_cap, w_rows=r3_w2.where(2, 1), w1_cond=w1,
+    stream_w=r3_1t, lds_grid=True, group_rows=gr, gate=_gate, dpp=(arch >= 11),
     xtoken=lambda row: row // xs, row_mask=lambda row: is_moe.logical_not() | ((expert(row) >= 0) & (expert(row) < local_experts)))
   # 2-kernel SDOT4 pipeline for dense small-batch (4..24 tokens) on RDNA3/4
   eff_tok = (gr > 0).where(gr, tok)
@@ -176,7 +178,8 @@ def _b_qgemv() -> UOp:
                                          _p(8, (2,), "i32"), out_features=outf, in_features=inf, ggml_type=qt, x_share=xs, tm=tm_cdna)
   k_moe_cdna_pipe = UOp.sink(k_cdna_m.call(p_out, p_raw, p_x, p_grid, *_route_call(28)))
   k_iq4_lds = _gguf._iq4_lds_gemv_kernel(p_out, p_raw, p_x, outf, inf, arch)
-  cond_iq4_lds = (arch >= 11) & is_moe.logical_not() & gr.eq(0) & tok.eq(1) & tok.eq(xrows) & qt.eq(_gguf.IQ4_XS) & (inf >= 2048)
+  cond_iq4_lds = ((arch.eq(12) | (arch.eq(11) & (inf >= 8192))) & is_moe.logical_not() & gr.eq(0) &
+                  tok.eq(1) & tok.eq(xrows) & qt.eq(_gguf.IQ4_XS) & (inf >= 2048))
   k_sel = UOp(Ops.WHERE, src=(cond_sdot4, k_sdot4_pipe, UOp(Ops.WHERE, src=(cond_iq4_lds, k_iq4_lds, k_direct))))
   return UOp(Ops.WHERE, src=(cond_moe_cdna, k_moe_cdna_pipe, UOp(Ops.WHERE, src=(cond_moe_fp8, k_moe_fp8_pipe, UOp(Ops.WHERE, src=(
     cond_moe_sdot, k_moe_sdot_pipe, UOp(Ops.WHERE, src=(cond_moe_r3, k_moe_r3_pipe, k_sel))))))))
@@ -188,7 +191,7 @@ def _b_gemm(kg:int, ln:int) -> UOp:
   p_out, p_raw, p_x, p_grid = _p(0, (tok, outf), "f32"), _p(1, (rb,), "u8"), _p(2, (tok, inf), "f16"), _p(3, (gl,), "u32")
   vt_in, vtok = (vt_raw := _v(4, "valid_tokens")), vt_raw.minimum(tok).maximum(1)
   if kg == 1:  # RDNA3: Direct-A + Single-Buffered-B + 1-Stage Reg Prefetch 2D FP16 WMMA + in-WG K-split (wk=2,4,8)
-    c_lg = (tok >= 128) & (tok % 128).eq(0) & (outf % 64).eq(0) & (inf % 128).eq(0) & (((tok // 128) * (outf // 64)) >= 192)
+    c_lg = (tok >= 128) & (tok % 128).eq(0) & (outf % 64).eq(0) & (inf % 128).eq(0) & (((tok // 128) * (outf // 64)) >= 160)
     c_md = (tok >= 64) & (tok % 64).eq(0) & (outf % 32).eq(0) & ((inf % 256).eq(0) | ((inf % 64).eq(0) & (tok >= 256))) & (
       ((tok // 64) * (outf // 32)) >= 96)
     c_wn2 = (c_lg & (tok >= 1024) & (outf >= 16384) & (outf % 128).eq(0) & (inf % 128).eq(0)
@@ -336,10 +339,10 @@ def _b_hc() -> UOp:
   return _amd._hc_coeffs_kernel(*args, 4, iters, eps, neps, waves=waves, ku=4, stream=True, dpp=dpp)
 
 def _b_gd() -> UOp:
-  tok, ba, hd, vt, kb, ak, arch = (_t("tokens"), _t("batch", 1, 64), _t("heads", 1, 256), _t("v_tiles", 1, 1024),
-                                   _t("k_blks", 1, 8), _t("alpha_k", 1, 256), _t("arch", 9, 12))
+  tok, ba, hd, kh, vt, kb, ak, arch = (_t("tokens"), _t("batch", 1, 64), _t("heads", 1, 256), _t("k_heads", 1, 256),
+                                       _t("v_tiles", 1, 1024), _t("k_blks", 1, 8), _t("alpha_k", 1, 256), _t("arch", 9, 12))
   K, sp = kb * 32, _v(7, "start_pos")
-  args = (_p(0, (ba, hd, tok, vt * 4), "f32"), _p(1, (ba, hd, tok, K), "f32"), _p(2, (ba, hd, tok, K), "f32"),
+  args = (_p(0, (ba, hd, tok, vt * 4), "f32"), _p(1, (ba, kh, tok, K), "f32"), _p(2, (ba, kh, tok, K), "f32"),
           _p(3, (ba, hd, tok, vt * 4), "f32"), _p(4, (ba, hd, tok), "f32"), _p(5, (ba, hd, tok, ak), "f32"),
           _p(6, (ba, hd, vt * 4, K), "f32"))
   return _amd._gated_delta_prefill_kernel(*args, k_blks=kb, alpha_k=ak, start_pos=sp, arch=arch, valid_tokens=_v(8, "valid_tokens"))
@@ -389,6 +392,34 @@ def _b_cdna_comp_attn() -> UOp:
   cp = k_part.call(partial, stats, p_q, p_kw, p_kp, p_idx, p_sink, p_frq, pos)
   return UOp.sink(k_comb.call(p_out, partial.after(cp), stats.after(cp), p_frq, pos))
 
+def _b_res_norm(h_dt:str) -> UOp:
+  tok, dim, lo, eps, dpp = _t("tokens"), _t("dim", 4), _t("last_only", 0, 1), _t("eps", 0.0, 1.0, dtypes.float32), _t("arch", 9, 12) >= 11
+  h_rows = lo.ne(0).where(1, tok)
+  return _amd._amd_res_norm_kernel(_p(0, (h_rows, dim), "f32"), _p(1, (h_rows, dim), h_dt), _p(2, (tok, dim), "f32"),
+                                   _p(3, (tok, dim), "f32"), _p(4, (dim,), "f32"), valid_tokens=_v(5, "valid_tokens"),
+                                   dim=dim, eps=eps, last_only=lo, dpp=dpp)
+
+def _b_gdn_ab(x_dt:str) -> UOp:
+  tok, hv, d, dpp = _t("tokens"), _t("H_v", 1, 256), _t("D", 8), _t("arch", 9, 12) >= 11
+  return _amd._amd_gdn_ab_kernel(_p(0, (1, hv, tok), "f32"), _p(1, (1, hv, tok, 1), "f32"), _p(2, (tok, d), x_dt),
+                                 _p(3, (hv, d), "f16"), _p(4, (hv, d), "f16"), _p(5, (hv,), "f32"), _p(6, (hv,), "f32"),
+                                 valid_tokens=_v(7, "valid_tokens"), H_v=hv, D=d, dpp=dpp)
+
+def _b_gdn_conv_qknorm() -> UOp:
+  tok, hk, hv, dh, kc, qs = _t("tokens"), _t("H_k", 1, 256), _t("H_v", 1, 256), _t("D_h", 32, 256), _t("K_conv", 2, 16), _t("qkv_stride", 32)
+  conv_ch = (2 * hk + hv) * dh
+  return _amd._amd_gdn_conv_qknorm_kernel(_p(0, (1, hk, tok, dh), "f32"), _p(1, (1, hk, tok, dh), "f32"), _p(2, (1, hv, tok, dh), "f32"),
+                                          _p(3, (1, kc - 1, conv_ch), "f32"), _p(4, (tok, qs), "f32"), _p(5, (conv_ch, kc), "f32"),
+                                          start_pos=_v(6, "start_pos"), valid_tokens=_v(7, "valid_tokens"),
+                                          H_k=hk, H_v=hv, D_h=dh, K_conv=kc, dpp=_t("arch", 9, 12) >= 11)
+
+def _b_gdn_norm_gate(z_dt:str) -> UOp:
+  tok, hv, dv, gs, go = _t("tokens"), _t("H_v", 1, 256), _t("D_v", 32, 256), _t("gate_stride", 32), _t("gate_off", 0)
+  eps, sg, dpp = _t("eps", 0.0, 1.0, dtypes.float32), _t("silu_gate", 0, 1), _t("arch", 9, 12) >= 11
+  return _amd._amd_gdn_norm_gate_kernel(_p(0, (tok, hv * dv), z_dt), _p(1, (1, hv, tok, dv), "f32"), _p(2, (tok, gs), "f32"),
+                                        _p(3, (dv,), "f32"), valid_tokens=_v(4, "valid_tokens"),
+                                        H_v=hv, D_v=dv, eps=eps, silu_gate=sg, gate_off=go, dpp=dpp)
+
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
   "amd_gemv_quant_f32": _b_qgemv,
@@ -402,6 +433,10 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "amd_loop_ctrl": _b_loop_ctrl,
   "amd_indexer_topk": _b_indexer_topk,
   "cdna_compressed_attn": _b_cdna_comp_attn,
+  **{f"amd_res_norm_{dt}": functools.partial(_b_res_norm, dt) for dt in ("f16", "f32")},
+  **{f"amd_gdn_ab_{dt}": functools.partial(_b_gdn_ab, dt) for dt in ("f16", "f32")},
+  "amd_gdn_conv_qknorm": _b_gdn_conv_qknorm,
+  **{f"amd_gdn_norm_gate_{dt}": functools.partial(_b_gdn_norm_gate, dt) for dt in ("f16", "f32")},
 }
 
 def _emit(name:str) -> str:
