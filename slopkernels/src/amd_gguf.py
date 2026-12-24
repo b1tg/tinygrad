@@ -9,20 +9,20 @@ from slopkernels.src.amd import (LOG2E, MFMA_ARG, WMMA_ARG, _amd_byte_perm, _amd
                                  _fast_exp2, _fast_fmax, _lane_xor, _nat, _reg, warp_reduce)
 
 GGML_BLOCK_SIZE, Q8_GROUP_SIZE = 256, 32
-F16, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K = 1, 8, 10, 11, 12, 13, 14
-IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, MXFP4, NVFP4 = 16, 17, 18, 19, 20, 21, 22, 23, 39, 40
-QUANT_SIZES = {Q8_0: 272, Q2_K: 84, Q3_K: 110, Q4_K: 144, Q5_K: 176, Q6_K: 210, IQ2_XXS: 66, IQ2_XS: 74,
-               IQ3_XXS: 98, IQ1_S: 50, IQ4_NL: 144, IQ3_S: 110, IQ2_S: 82, IQ4_XS: 136, MXFP4: 136, NVFP4: 144}
-QUANT_NAMES = {Q8_0: "q8_0", Q2_K: "q2_k", Q3_K: "q3_k", Q4_K: "q4_k", Q5_K: "q5_k", Q6_K: "q6",
+F16, Q5_0, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K = 1, 6, 8, 10, 11, 12, 13, 14
+IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, MXFP4, NVFP4, Q2_0 = 16, 17, 18, 19, 20, 21, 22, 23, 39, 40, 42
+QUANT_SIZES = {Q5_0: 176, Q8_0: 272, Q2_K: 84, Q3_K: 110, Q4_K: 144, Q5_K: 176, Q6_K: 210, IQ2_XXS: 66, IQ2_XS: 74,
+               IQ3_XXS: 98, IQ1_S: 50, IQ4_NL: 144, IQ3_S: 110, IQ2_S: 82, IQ4_XS: 136, MXFP4: 136, NVFP4: 144, Q2_0: 72}
+QUANT_NAMES = {Q5_0: "q5_0", Q8_0: "q8_0", Q2_K: "q2_k", Q3_K: "q3_k", Q4_K: "q4_k", Q5_K: "q5_k", Q6_K: "q6",
                IQ2_XXS: "iq2_xxs", IQ2_XS: "iq2_xs", IQ3_XXS: "iq3_xxs", IQ1_S: "iq1_s", IQ4_NL: "iq4_nl",
-               IQ3_S: "iq3_s", IQ2_S: "iq2_s", IQ4_XS: "iq4_xs", MXFP4: "mxfp4", NVFP4: "nvfp4"}
-SMALL_BLOCK_QUANTS = {Q8_0: (1, 17), IQ4_NL: (1, 9), MXFP4: (1, 17), NVFP4: (2, 9)}
-HALFWORD_QUANTS = {Q8_0, Q2_K, Q3_K, Q6_K, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ4_NL, IQ3_S, IQ2_S}
+               IQ3_S: "iq3_s", IQ2_S: "iq2_s", IQ4_XS: "iq4_xs", MXFP4: "mxfp4", NVFP4: "nvfp4", Q2_0: "q2_0"}
+SMALL_BLOCK_QUANTS = {Q5_0: (1, 11), Q8_0: (1, 17), IQ4_NL: (1, 9), MXFP4: (1, 17), NVFP4: (2, 9), Q2_0: (2, 9)}
+HALFWORD_QUANTS = {Q5_0, Q8_0, Q2_K, Q3_K, Q6_K, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ4_NL, IQ3_S, IQ2_S, Q2_0}
 OTF_FP8_QUANTS = {Q8_0, Q6_K, Q5_K, Q4_K, Q3_K, Q2_K, IQ4_XS, IQ4_NL, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_S, MXFP4, NVFP4}
 _RPW2_QUANTS = {IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_XXS, IQ3_S}
 _LDS_GRID_QUANTS = {IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS}
 _WMMA_TBL_QUANTS = {IQ2_XXS, IQ2_XS, IQ1_S, IQ2_S, IQ3_XXS, IQ3_S}
-_R3_FAST_B_QUANTS = (Q8_0, Q2_K, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL, MXFP4, NVFP4, IQ3_XXS, IQ3_S, IQ2_S, IQ1_S)
+_R3_FAST_B_QUANTS = (Q5_0, Q8_0, Q2_K, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL, MXFP4, NVFP4, IQ3_XXS, IQ3_S, IQ2_S, IQ1_S, Q2_0)
 IQ4NL_LUT = (0xbfad9881, 0xf6eaddcf, 0x26190d01, 0x71594535)
 IQ4NL_U8_LUT = tuple(x ^ 0x80808080 for x in IQ4NL_LUT)
 _IQ4NL_VALS = (-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113)
@@ -173,7 +173,10 @@ def _small_block(sb_base:UOp, sub:UOp, qt:int) -> UOp:
 
 # ******** unified single-kernel direct fdot2 GEMV & MoE (RDNA3 / RDNA4 / CDNA) ********
 
-_DOT_U8_QUANTS = {Q8_0, Q4_K, Q5_K, Q6_K, Q2_K, IQ4_XS, IQ4_NL, IQ3_S}
+def _q5_0_qh_hi(qh:UOp, sh:int|UOp) -> UOp: return (((qh >> _sh(sh)) & 15) * UOp.const(0x02040810, dtypes.uint32)) & 0x10101010
+def _unpack_q2(b:UOp) -> UOp: return (b & 3) | ((b & 12) << 6) | ((b & 48) << 12) | ((b & 192) << 18)
+
+_DOT_U8_QUANTS = {Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, Q2_K, IQ4_XS, IQ4_NL, IQ3_S, Q2_0}
 
 def _direct_group_dot_fn(raw:UOp, base:UOp, sub:UOp, qt:int, grid:UOp|None, wr:UOp, sc_r:UOp,
                          stream_w:bool|UOp=True, lane:UOp|None=None, deps:tuple[UOp, ...]=(), dpp:bool|UOp=False) -> UOp:
@@ -224,6 +227,14 @@ def _direct_group_dot_fn(raw:UOp, base:UOp, sub:UOp, qt:int, grid:UOp|None, wr:U
       s4 = _iq_even_signs((sc_w >> _sh(7 * p)) & 127) >> _sh(k2 * 4)
       return grid[g_i].load() ^ _sign_h2(s4), grid[g_i + 1].load() ^ _sign_h2(s4 >> 2)
     return put_sc(fill16_pairs(iq3x_p), sc, sc, z, z)
+  if qt == Q5_0:
+    sc, qh = _half(ld(raw[base], st=False)), _ld_ua(raw[base + 1], 1, stream=stream_w)[0]
+    pr, b = st_v(UOp.stack(*_ld_ua(raw[base + 3], 4, stream=stream_w))), UOp.const(-1040.0, dtypes.float32) * sc
+    return put_sc(fill8(lambda j: ((pr[j % 4].load() >> _sh((j // 4) * 4)) & 0x0f0f0f0f) | _q5_0_qh_hi(qh, j * 4)), sc, sc, b, b)
+  if qt == Q2_0:
+    sc = _half(ld(raw[base], st=False))
+    pr, b = st_v(UOp.stack(*_ld_ua(raw[base + 1 + (sub % 2) * 4], 2, stream=stream_w))), UOp.const(-1025.0, dtypes.float32) * sc
+    return put_sc(fill8(lambda j: _unpack_q2((pr[j // 4].load() >> _sh((j % 4) * 8)) & 255)), sc, sc, b, b)
   if qt == Q8_0:
     ws = _ld_ua(raw[base + 1], 4, stream=stream_w) + _ld_ua(raw[base + 9], 4, stream=stream_w)
     sc = _half(ld(raw[base], st=False))
@@ -577,6 +588,14 @@ def _sdot4_group_dot(raw:UOp, base:UOp, sub:UOp, qt:int, grid:UOp|None, wr:UOp, 
     w0, w1 = fn_p(j)
     return UOp.group(wr.after(*deps)[j].store(w0), wr.after(*deps)[j + 4].store(w1)).end(j)
   def put_sc(w_st:UOp, a0:UOp, a1:UOp, b0:UOp, b1:UOp) -> UOp: return UOp.group(w_st, sc_r.after(*deps).store(UOp.stack(a0, a1, b0, b1)))
+  if qt == Q5_0:
+    sc, qh = _half(ld(raw[base], st=False)), _ld_ua(raw[base + 1], 1, stream=stream_w)[0]
+    pr, c80 = st_v(UOp.stack(*_ld_ua(raw[base + 3], 4, stream=stream_w))), UOp.const(0x80808080, dtypes.uint32)
+    return put_sc(fill8(lambda j: ((((pr[j % 4].load() >> _sh(j // 4 * 4)) & 0x0f0f0f0f) | _q5_0_qh_hi(qh, j * 4)) + 0x70707070) ^ c80), sc, sc, z, z)
+  if qt == Q2_0:
+    sc, c80 = _half(ld(raw[base], st=False)), UOp.const(0x80808080, dtypes.uint32)
+    pr = st_v(UOp.stack(*_ld_ua(raw[base + 1 + (sub % 2) * 4], 2, stream=stream_w)))
+    return put_sc(fill8(lambda j: (_unpack_q2((pr[j // 4].load() >> _sh((j % 4) * 8)) & 255) + 0x7f7f7f7f) ^ c80), sc, sc, z, z)
   if qt == Q8_0:
     ws = ld(raw[base + 1], 8).bitcast(dtypes.uint32).cat(ld(raw[base + 9], 8).bitcast(dtypes.uint32))
     sc = _half(ld(raw[base], st=False))
@@ -741,21 +760,34 @@ def _sdot4_gemv_kernel(out:UOp, raw:UOp, xq:UOp, xds:UOp, grids:tuple[UOp, ...],
   return UOp.group(st_w1, st_wk).end(lane, wave_k, w_row, rb).sink(arg=KernelInfo(name=kname, opts_to_apply=()))
 
 @functools.cache
-def _sdot4_moe_kernel(out:UOp, raw:UOp, xq:UOp, xds:UOp, grid:UOp, tok_idx:UOp, tile_exp:UOp,
+def _sdot4_moe_kernel(out:UOp, raw:UOp, xq:UOp, xds:UOp, grid:UOp, sel:UOp, tok_idx:UOp, tile_exp:UOp,
                       tile_off:UOp, tile_cnt:UOp, total_tiles:UOp, *, out_features:UOp, in_features:UOp,
-                      qt:int|UOp, x_share:UOp, bm:int=8, w_rows:int=4, waves_k:int=1, rpw:int=2,
+                      qt:int|UOp, num_experts:UOp, x_share:UOp, ndev:int|UOp=1, bm:int=8, w_rows:int=4, waves_k:int=1, rpw:int=2,
                       stream_w:bool=False) -> UOp:
-  # Routed MoE SDOT4 kernel (ZERO WMMA, ZERO W_lds, ZERO K-loop barriers; wins on low tokens/expert & all 16 quants on RDNA3!).
+  # Routed MoE SDOT4 kernel (ZERO WMMA, ZERO W_lds, ZERO K-loop barriers; wins on low tokens/expert & all 18 quants on RDNA3!).
   qtypes = (qt,) if isinstance(qt, int) else tuple(QUANT_NAMES)
-  G_cnt, m_tiles_tot, x_rows = in_features // 32, tile_exp.shape[0], xq.shape[0]
-  assert isinstance(m_tiles_tot, UOp) and isinstance(x_rows, UOp)
-  row_blks, threads = out_features // (w_rows * rpw), waves_k * w_rows * 32
+  G_cnt, m_tiles_tot, x_rows, tok_tot = in_features // 32, tile_exp.shape[0], xq.shape[0], out.shape[0]
+  assert isinstance(m_tiles_tot, UOp) and isinstance(x_rows, UOp) and isinstance(tok_tot, UOp)
+  bn_s = w_rows * rpw
+  row_blks, threads = out_features // bn_s, waves_k * w_rows * 32
   steps = (G_cnt + waves_k * 32 - 1) // (waves_k * 32)
   gid = UOp.range(m_tiles_tot * row_blks, 0, AxisType.GLOBAL)
   block_m, rblk = gid // row_blks, gid % row_blks
   lane, wave_k, w_row = UOp.range(32, -1, AxisType.WARP), UOp.range(waves_k, 1, AxisType.LOCAL), UOp.range(w_rows, 2, AxisType.LOCAL)
   tid, row_base = (w_row * waves_k + wave_k) * 32 + lane, (rblk * w_rows + w_row) * rpw
-  guard = _nat("({{ if ((int)({0}) >= (int)({1})) return; 0; }})", dtypes.int32, block_m, total_tiles[0].load(), inline=False)
+  dev_off = UOp.range(ndev, 99, AxisType.DEVICE) * num_experts
+  has_oob = total_tiles[1].load().cast(dtypes.weakint) < tok_tot
+  r_zo = UOp.range(has_oob.cast(dtypes.weakint), 87)
+  zo_tot = bm * bn_s
+  zo_i = UOp.range((zo_tot + threads - 1) // threads, 89)
+  zp = tid + zo_i * threads
+  zp_ok, zp_s = zp < zo_tot, zp.minimum(zo_tot - 1)
+  zr, zc = block_m * bm + zp_s // bn_s, rblk * bn_s + zp_s % bn_s
+  zr_ok = has_oob & zp_ok & (zr < tok_tot) & (zc < out_features)
+  ze = zr_ok.where(sel[zr.valid(zr_ok)].load() - dev_off.cast(dtypes.int32), UOp.const(0, dtypes.int32))
+  z_inv = zr_ok & ((ze < 0) | (ze >= num_experts.cast(dtypes.int32)))
+  zo_done = out[zr.valid(z_inv), zc.valid(z_inv)].store(UOp.const(0.0, out.dtype)).end(zo_i, r_zo)
+  guard = _nat("({{ if ((int)({0}) >= (int)({1})) return; 0; }})", dtypes.int32, block_m, total_tiles.after(zo_done)[0].load(), inline=False)
   exp_id = tile_exp.after(guard)[block_m].load().cast(dtypes.weakint)
   cnt_m = tile_cnt.after(guard)[block_m].load().cast(dtypes.weakint)
   off_m = tile_off.after(guard)[block_m].load().cast(dtypes.weakint)
@@ -871,6 +903,13 @@ def _make_wmma_dequant(raw:UOp, qt:int, lane_group:UOp, kgroups:int, k_u:UOp, ta
       nib = (raw[base + 2 + sub * 4 + w_idx].load() >> _sh(b_u * 8 + half * 4)) & 15
       return (_lut16_i8(nib, IQ4NL_LUT) * _iq4_scale(raw, base, sub)).cast(dtypes.float16)
     if qt in SMALL_BLOCK_QUANTS: base = _small_block(base, sub, qt)
+    if qt == Q5_0:
+      nib = (_load_byte(raw, base, 6 + w_idx * 4 + b_u) >> _sh(half * 4)) & 15
+      hb = (_load_u32(raw, base, 2) >> _sh(half * 16 + w_idx * 4 + b_u)) & 1
+      return (((nib | (hb << 4)).cast(dtypes.int32) - 16).float() * _half(raw[base])).cast(dtypes.half)
+    if qt == Q2_0:
+      q2 = (_load_byte(raw, base, 2 + (sub % 2) * 8 + half * 4 + w_idx) >> _sh(b_u * 2)) & 3
+      return ((q2.cast(dtypes.int32) - 1).float() * _half(raw[base])).cast(dtypes.half)
     if qt == IQ4_NL:
       nib = (_load_byte(raw, base, 2 + w_idx * 4 + b_u) >> _sh(half * 4)) & 15
       return (_lut16_i8(nib, IQ4NL_LUT) * _half(raw[base])).cast(dtypes.half)
@@ -963,8 +1002,8 @@ def _quant_linear_f16_wmma_kernel(out:UOp, raw:UOp, x:UOp, *grids:UOp, m_blks:UO
 
 # ******** RDNA3 Single-Buffered-B 2D FP16 WMMA (dense + MoE shared quant load/dequant) ********
 
-_R3_B_STRIDES = {F16: 16, Q4_K: 6, Q5_K: 10, Q6_K: 10, Q2_K: 10, IQ4_XS: 6, IQ4_NL: 5, Q8_0: 9, MXFP4: 5, NVFP4: 5,
-                 IQ3_XXS: 4, IQ3_S: 6, IQ2_S: 5, IQ1_S: 3}
+_R3_B_STRIDES = {F16: 16, Q5_0: 6, Q4_K: 6, Q5_K: 10, Q6_K: 10, Q2_K: 10, IQ4_XS: 6, IQ4_NL: 5, Q8_0: 9, MXFP4: 5, NVFP4: 5,
+                 IQ3_XXS: 4, IQ3_S: 6, IQ2_S: 5, IQ1_S: 3, Q2_0: 3}
 
 def _r3_load_b_q(q:int, rq:UOp, gn:UOp, gbg:UOp, in_features:UOp, e_off:int|UOp=0) -> list[UOp]:
   if q == F16:
@@ -1005,6 +1044,12 @@ def _r3_load_b_q(q:int, rq:UOp, gn:UOp, gbg:UOp, in_features:UOp, e_off:int|UOp=
     sub, base = gbg % 8, e_off + (gn * (in_features // 256) + gbg // 8) * 34
     hdr = _amd_load(rq[base], 2)
     return _v4(_amd_load(rq[base + 2 + sub * 4], 4)) + [hdr[0], hdr[1]]
+  if q == Q5_0:
+    wb = e_off + (gn * (in_features // 32) + gbg) * 11
+    return _ld_ua(rq[wb + 3], 4) + [_ld_ua(rq[wb + 1], 1)[0], rq[wb].load().cast(dtypes.uint32)]
+  if q == Q2_0:
+    wb, h64 = e_off + (gn * (in_features // 64) + gbg // 2) * 9, gbg % 2
+    return _ld_ua(rq[wb + 1 + h64 * 4], 2) + [rq[wb].load().cast(dtypes.uint32)]
   if q == IQ4_NL:
     wb = e_off + (gn * (in_features // 32) + gbg) * 9
     return _v4(_amd_load(rq[wb + 1], 8).bitcast(dtypes.uint32)) + [rq[wb].load().cast(dtypes.uint32)]
@@ -1103,6 +1148,18 @@ def _r3_dequant_b_q(q:int, rq:UOp, reg:UOp, bi:UOp, gn:UOp, gbg:UOp, in_features
     hs = [((_amd_byte_perm(c4b, ux_u, UOp.const(0x07060500 + b, dtypes.uint32)).bitcast(dtypes.float32) + zf) * sc_f).cast(dtypes.half)
           for b in range(4)]
     return UOp.group(td[k_r, j_r, 0].store(UOp.stack(hs[0], hs[1])), td[k_r, j_r, 1].store(UOp.stack(hs[2], hs[3]))).end(j_r, k_r)
+  if q == Q5_0:
+    qh, d_u, k_r, j_r = reg[bi, 4].load(), reg[bi, 5].load(), UOp.range(2, rid + 1), UOp.range(4, rid + 2)
+    u5 = ((reg[bi, j_r].load() >> _sh(k_r * 4)) & 0x0f0f0f0f) | _q5_0_qh_hi(qh, k_r * 16 + j_r * 4)
+    sc2, n1040 = _splat_h2(d_u), UOp.const(0xe410e410, dtypes.uint32).reshape((1,)).bitcast(dtypes.half)
+    h0, h1 = ((_amd_byte_perm(c64, u5, sl).reshape((1,)).bitcast(dtypes.half) + n1040) * sc2 for sl in (slo, shi))
+    return UOp.group(td[k_r, j_r, 0].store(h0), td[k_r, j_r, 1].store(h1)).end(j_r, k_r)
+  if q == Q2_0:
+    sc2, n1025 = _splat_h2(reg[bi, 2].load()), UOp.const(0xe401e401, dtypes.uint32).reshape((1,)).bitcast(dtypes.half)
+    k_r, j_r = UOp.range(2, rid + 1), UOp.range(4, rid + 2)
+    u2 = _unpack_q2((reg[bi, k_r].load() >> _sh(j_r * 8)) & 255)
+    h0, h1 = ((_amd_byte_perm(c64, u2, sl).reshape((1,)).bitcast(dtypes.half) + n1025) * sc2 for sl in (slo, shi))
+    return UOp.group(td[k_r, j_r, 0].store(h0), td[k_r, j_r, 1].store(h1)).end(j_r, k_r)
   if q == Q8_0:
     sc2, k_r, j_r = _splat_h2(reg[bi, 8].load()), UOp.range(2, rid + 1), UOp.range(4, rid + 2)
     w = reg[bi, k_r * 4 + j_r].load() ^ c80
@@ -1452,6 +1509,19 @@ def _rdna4_zlds_f16_kernel(out:UOp, raw:UOp, x:UOp, *grids:UOp, tok:UOp, out_fea
       p = _ld(raw_u32[base + 2 + sub_c * 4 + lg * 2], 2)
       return UOp.group(*(bd[m_r, h_i].store(_deq_f32_h8(_nibble_lut(p[0], UOp.const(h_i * 4, dtypes.uint32), IQ4NL_U8_LUT),
                                                         _nibble_lut(p[1], UOp.const(h_i * 4, dtypes.uint32), IQ4NL_U8_LUT), sc_f, zf_128))
+                         for h_i in (0, 1))).end(m_r)
+    if q == Q5_0:
+      m_r, n1040 = UOp.range(2, 16), UOp.const(0xe410e410, dtypes.uint32).reshape((1,)).bitcast(dtypes.half)
+      wb = base + (sp_r * 2 + m_r) * 11
+      sc2, qh, ps = _splat_h2(_ld(rq[wb]).cast(dtypes.uint32)), _load_u32(rq, wb, 2), _ld_ua(rq[wb + 3 + lg * 4], 2)
+      return UOp.group(*(bd[m_r, h_i].store(_deq_h8(((ps[0] >> _sh(h_i * 4)) & 0x0f0f0f0f) | _q5_0_qh_hi(qh, h_i * 16 + lg * 8),
+                                                    ((ps[1] >> _sh(h_i * 4)) & 0x0f0f0f0f) | _q5_0_qh_hi(qh, h_i * 16 + lg * 8 + 4), sc2, n1040))
+                         for h_i in (0, 1))).end(m_r)
+    if q == Q2_0:
+      wb, m_r, n1025 = base + sp_r * 9, UOp.range(2, 16), UOp.const(0xe401e401, dtypes.uint32).reshape((1,)).bitcast(dtypes.half)
+      sc2, ps = _splat_h2(_ld(rq[wb]).cast(dtypes.uint32)), _ld_ua(rq[wb + 1 + m_r * 4], 2)
+      return UOp.group(*(bd[m_r, h_i].store(_deq_h8(_unpack_q2((ps[h_i] >> _sh(lg * 16)) & 255),
+                                                    _unpack_q2((ps[h_i] >> _sh(lg * 16 + 8)) & 255), sc2, n1025))
                          for h_i in (0, 1))).end(m_r)
     if q == IQ4_NL:
       m_r = UOp.range(2, 16)
@@ -1884,7 +1954,7 @@ def _fp8_dequant_b128(q:int, get_u:Callable[[int|UOp], UOp], grid:UOp, bg:UOp, g
 
 @functools.cache
 def _rdna3_moe_wmma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, sel:UOp, tok_idx:UOp, tile_exp:UOp, tile_off:UOp, tile_cnt:UOp, total_tiles:UOp, *,
-                           out_features:UOp, in_features:UOp, ggml_type:int|UOp, num_experts:UOp, x_share:int|UOp=1,
+                           out_features:UOp, in_features:UOp, ggml_type:int|UOp, num_experts:UOp, x_share:int|UOp=1, ndev:int|UOp=1,
                            tm:int|UOp=1, wm:int|UOp=1, wn:int|UOp=4, tn:int|UOp=1, bk:int|UOp=64) -> UOp:
   # RDNA3 routed MoE prefill FP16 WMMA (single-buffered swizzled B_lds + cooperative A_lds, peeled 1-stage b_reg+a_raw prefetch, lgkmcnt(0) barriers).
   qts = (ggml_type,) if isinstance(ggml_type, int) else _R3_FAST_B_QUANTS
@@ -1898,7 +1968,8 @@ def _rdna3_moe_wmma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, sel:UOp, tok_idx:U
   block_m, block_n = gid // n_blks, gid % n_blks
   lane, wave = UOp.range(32, -1, AxisType.WARP), UOp.range(waves, 2, AxisType.LOCAL)
   wave_m, wave_n, tid, col, lg = wave // wn, wave % wn, wave * 32 + lane, lane % 16, lane // 16
-  # Zero out unrouted (sel < 0 or sel >= num_experts) rows when total_valid < tok_tot.
+  # Zero out unrouted (sel - dev_off < 0 or >= num_experts) rows when total_valid < tok_tot.
+  dev_off = UOp.range(ndev, 99, AxisType.DEVICE) * num_experts
   has_oob = total_tiles[1].load().cast(dtypes.weakint) < tok_tot
   r_zo = UOp.range(has_oob.cast(dtypes.weakint), 87)
   zo_tot = bm * bn
@@ -1907,7 +1978,7 @@ def _rdna3_moe_wmma_kernel(out:UOp, raw:UOp, x:UOp, grid:UOp, sel:UOp, tok_idx:U
   zp_ok, zp_s = zp < zo_tot, zp.minimum(zo_tot - 1)
   zr, zc = block_m * bm + zp_s // bn, block_n * bn + zp_s % bn
   zr_ok = has_oob & zp_ok & (zr < tok_tot) & (zc < out_features)
-  ze = zr_ok.where(sel[zr.valid(zr_ok)].load(), UOp.const(0, dtypes.int32))
+  ze = zr_ok.where(sel[zr.valid(zr_ok)].load() - dev_off.cast(dtypes.int32), UOp.const(0, dtypes.int32))
   z_inv = zr_ok & ((ze < 0) | (ze >= num_experts.cast(dtypes.int32)))
   zo_done = out[zr.valid(z_inv), zc.valid(z_inv)].store(UOp.const(0.0, out.dtype)).end(zo_i, r_zo)
   guard = _nat("({{ if ((int)({0}) >= (int)({1})) return; 0; }})", dtypes.int32, block_m, total_tiles.after(zo_done)[0].load(), inline=False)

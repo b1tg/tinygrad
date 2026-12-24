@@ -144,13 +144,18 @@ def qwen4exp_spec(tokens:Tensor, w:dict[str, Tensor], c:Qwen4ExpConfig, ple_tabl
       x = x + gated + conv.reshape(1, T, c.hc_count, c.dim)
 
     xn = _grouped_rmsnorm(x, w[p+"hc_attn_norm.weight"], c.norm_eps).flatten(2)
-    down, inject = (linear(xn, w[p+"hc_attn_down_inject.weight"]) / c.hc_count).split([c.hc_low_rank, c.hc_count], dim=-1)
+    if p + "hc_attn_down_inject.weight" in w:
+      down, inject = (linear(xn, w[p+"hc_attn_down_inject.weight"]) / c.hc_count).split([c.hc_low_rank, c.hc_count], dim=-1)
+    else:
+      down, inject = linear(xn, w[p+"hc_attn_down.weight"]) / c.hc_count, linear(xn, w[p+"hc_attn_inject.weight"]) / c.hc_count
     h = (linear(down.silu(), w[p+"hc_attn_up.weight"]).sigmoid() * xn).reshape(B, T, c.hc_count, c.dim).mean(2)
 
     if c.ssm_layers[i]:
-      qkv, out_gate = linear(h, w[p+"attn_qkv_gate.weight"]).split([c_qkv, v_dim], dim=-1)
+      if p + "attn_qkv_gate.weight" in w: qkv, out_gate = linear(h, w[p+"attn_qkv_gate.weight"]).split([c_qkv, v_dim], dim=-1)
+      else: qkv, out_gate = linear(h, w[p+"attn_qkv.weight"]), linear(h, w[p+"attn_gate.weight"])
       out_gate = out_gate.reshape(B, T, c.num_v_heads, c.head_v_dim)
-      beta, alpha = linear(h, w[p+"ssm_beta_alpha.weight"]).chunk(2, dim=-1)
+      if p + "ssm_beta_alpha.weight" in w: beta, alpha = linear(h, w[p+"ssm_beta_alpha.weight"]).chunk(2, dim=-1)
+      else: beta, alpha = linear(h, w[p+"ssm_beta.weight"]), linear(h, w[p+"ssm_alpha.weight"])
       beta = beta.sigmoid().reshape(B, T, c.num_v_heads).transpose(1, 2).float()
       alpha = ((alpha.float() + w[p+"ssm_dt.bias"].float()).softplus() * w[p+"ssm_a"].float()).exp()
       alpha = alpha.reshape(B, T, c.num_v_heads, 1).transpose(1, 2)
@@ -187,7 +192,10 @@ def qwen4exp_spec(tokens:Tensor, w:dict[str, Tensor], c:Qwen4ExpConfig, ple_tabl
     x = x + sub.unsqueeze(2) * inject.sigmoid().unsqueeze(-1) * 2
 
     xn = _grouped_rmsnorm(x, w[p+"hc_ffn_norm.weight"], c.norm_eps).flatten(2)
-    down, inject = (linear(xn, w[p+"hc_ffn_down_inject.weight"]) / c.hc_count).split([c.hc_low_rank, c.hc_count], dim=-1)
+    if p + "hc_ffn_down_inject.weight" in w:
+      down, inject = (linear(xn, w[p+"hc_ffn_down_inject.weight"]) / c.hc_count).split([c.hc_low_rank, c.hc_count], dim=-1)
+    else:
+      down, inject = linear(xn, w[p+"hc_ffn_down.weight"]) / c.hc_count, linear(xn, w[p+"hc_ffn_inject.weight"]) / c.hc_count
     h = (linear(down.silu(), w[p+"hc_ffn_up.weight"]).sigmoid() * xn).reshape(B, T, c.hc_count, c.dim).mean(2)
 
     r_logits = linear(h, w[p+"ffn_gate_inp.weight"]).float()

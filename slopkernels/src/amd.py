@@ -2017,6 +2017,45 @@ def _amd_hc_moe_res_norm_kernel(xs_out:UOp, xn_out:UOp, x_in:UOp, x_down:UOp, pr
   return UOp.group(b1, p2).end(lane, wave, c_wg, tok_i).sink(arg=KernelInfo(name="hc_moe_res_norm", opts_to_apply=()))
 
 @functools.cache
+def _amd_moe_ep_combine_kernel(ff_out:UOp, x_down:UOp, sel:UOp, probs:UOp, shexp:UOp, h:UOp, w_sg:UOp, *,
+                               valid_tokens:UOp, K:UOp, D:UOp, local_experts:UOp, ndev:UOp, dpp:bool|UOp=True) -> UOp:
+  T_pad = x_down.shape[0]
+  assert isinstance(T_pad, UOp)
+  vtok, n4, waves = _unbind(valid_tokens).minimum(T_pad).maximum(1), D // 4, 8
+  threads, steps = waves * 32, (n4 + waves * 32 - 1) // (waves * 32)
+  dev_off = UOp.range(ndev, 99, AxisType.DEVICE) * local_experts
+  tok = UOp.range(vtok, 0, AxisType.GLOBAL)
+  wave, lane = UOp.range(waves, 1, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, axis_type=AxisType.WARP)
+  tid, z, one = wave * 32 + lane, UOp.const(0.0, dtypes.float32), UOp.const(1.0, dtypes.float32)
+  lds0 = UOp.alloc((waves,), dtypes.float32, addrspace=AddrSpace.LOCAL)
+  ff_buf = UOp.alloc((steps, 4), dtypes.float32, addrspace=AddrSpace.REG)
+
+  ss0, s0 = _reg((1,), 0.0), UOp.range(steps, 2)
+  ok0, d0 = (i0 := tid + s0 * threads) < n4, i0.minimum(n4 - 1) * 4
+  hv0, wv0 = _amd_load(h[tok, d0], 4), _amd_load(w_sg[d0], 4)
+  p0 = ss0[0].store(ss0.after(s0)[0].load() + ok0.where(
+    hv0[0].float()*wv0[0] + hv0[1].float()*wv0[1] + hv0[2].float()*wv0[2] + hv0[3].float()*wv0[3], z)).end(s0)
+  b0 = lds0[wave.valid(lane.eq(0))].store(warp_reduce(ss0.after(p0)[0].load(), full_wave=True, dpp=dpp)).barrier()
+  wi0 = UOp.range(waves, 3)
+  sg = (one + _fast_exp2(-(lds0.after(b0)[wi0].load().reduce(wi0, arg=(Ops.ADD, 0))) * LOG2E)).reciprocal()
+
+  si = UOp.range(steps, 4)
+  shv = _amd_load(shexp[tok, (tid + si * threads).minimum(n4 - 1) * 4], 4)
+  f_init = UOp.group(*(ff_buf.after(b0)[si, j].store(shv[j] * sg) for j in range(4))).end(si)
+
+  ki = UOp.range(K, 5)
+  se = sel[tok, ki].load() - dev_off
+  r_hit = UOp.range(((se >= 0) & (se < local_experts)).cast(dtypes.weakint), 6)
+  pk, sf = probs[tok, ki].load(), UOp.range(steps, 7)
+  xd = _amd_load(x_down[tok, ki, (tid + sf * threads).minimum(n4 - 1) * 4], 4)
+  f_hit = UOp.group(*(ff_buf[sf, j].store(ff_buf.after(f_init, ki, r_hit)[sf, j].load() + xd[j] * pk) for j in range(4))).end(sf, r_hit, ki)
+
+  ff_r, so = ff_buf.after(f_hit), UOp.range(steps, 8)
+  oko, do = (io := tid + so * threads) < n4, io.minimum(n4 - 1) * 4
+  st = UOp.group(*(ff_out[tok, (do + j).valid(oko)].store(ff_r[so, j].load().cast(ff_out.dtype)) for j in range(4))).end(so)
+  return st.end(lane, wave, tok).sink(arg=KernelInfo(name="moe_ep_combine", opts_to_apply=()))
+
+@functools.cache
 def _amd_qsa_q_norm_k_store_kernel(iq_out:UOp, cache_kg:UOp, iq_in:UOp, ik_in:UOp, w_q:UOp, freqs:UOp, *,
                                    start_pos:UOp, valid_tokens:UOp, H_i:UOp, D_i:UOp, rope_dim:UOp, eps:UOp,
                                    k_off:int|UOp=0, dpp:bool|UOp=True) -> UOp:

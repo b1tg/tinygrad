@@ -347,6 +347,28 @@ class TestSlopKernelsUIR(unittest.TestCase):
                    UOp.const(41), axis=1, B=1, H_KV=1, G=2, d_blks=1, n_blks=2, C=2, valid_kv_offset=0, arch=unwrap(_amd_target())[0],
                    window=0, T=1, causal=1, ring=0).numpy()
     np.testing.assert_allclose(got_fs, _sdpa_ref(q_np, kv_np, 41), rtol=5e-3, atol=5e-3)
+    # 5. Expert-sharded RDNA3 MoE prefill WMMA (Q2_0, ndev=2) + amd_moe_ep_combine_f16
+    from slopkernels.models import ops as mops
+    t_ep, k_ep, d_ep, ne_ep = 16, 2, 256, 2
+    raw_q2 = np.zeros((ne_ep, d_ep, d_ep // 64, 18), dtype=np.uint8)
+    raw_q2[..., :2] = np.array([0.05], dtype=np.float16).view(np.uint8)
+    raw_q2[..., 2:] = rng.integers(0, 256, size=(ne_ep, d_ep, d_ep // 64, 16), dtype=np.uint8)
+    q2_vals = (((raw_q2[..., 2:, None] >> np.array([0, 2, 4, 6], dtype=np.uint8)) & 3).reshape(ne_ep, d_ep, d_ep).astype(np.int8) - 1)
+    w_q2_ref = q2_vals.astype(np.float32) * np.float32(np.float16(0.05))
+    w_q2_sh = Tensor(raw_q2.reshape(ne_ep, -1)).shard(devs, axis=0).flatten().realize()
+    x_ep, sel_ep = rng.normal(0, 0.3, (t_ep, d_ep)).astype(np.float32), rng.integers(0, ne_ep, size=(t_ep, k_ep), dtype=np.int32)
+    probs_ep = rng.uniform(0.1, 0.9, (t_ep, k_ep)).astype(np.float32)
+    sh_ep, h_ep, wsg_ep = (rng.normal(0, 0.3, s).astype(np.float32) for s in ((2, 1, t_ep, d_ep), (1, t_ep, d_ep), (d_ep,)))
+    xd_ep = _qgemv(w_q2_sh.device, w_q2_sh, Tensor(x_ep).shard(devs, None).realize(), Tensor(sel_ep.reshape(-1)).shard(devs, None).realize(), g0,
+                   axis=0, qtype=42, tokens=t_ep * k_ep, x_rows=t_ep, out_features=d_ep, in_features=d_ep,
+                   raw_bytes=int(w_q2_sh.uop.max_shard_shape[0]), use_sel=1, x_share=k_ep, ndev=2, arch=11, num_experts=ne_ep)
+    xd_5 = xd_ep.reshape(2, 1, t_ep, k_ep, d_ep)
+    comb = unwrap(mops.moe_ep_combine(xd_5, Tensor(sel_ep[None]).shard(devs, None).realize(), Tensor(probs_ep[None]).shard(devs, None).realize(),
+                                      Tensor(sh_ep).shard(devs, 0).realize(), Tensor(h_ep).shard(devs, None).realize(),
+                                      Tensor(wsg_ep).shard(devs, None).realize(), t_ep, local_experts=ne_ep // 2)).sum(0).float().numpy()
+    sg_ref = 1.0 / (1.0 + np.exp(-(h_ep.astype(np.float16).astype(np.float32) * wsg_ep).sum(-1, keepdims=True)))
+    ref_ep = sum(probs_ep[:, j:j + 1] * np.einsum("ti,toi->to", x_ep, w_q2_ref[sel_ep[:, j]]) for j in range(k_ep))[None] + sh_ep.sum(0) * sg_ref
+    _close(comb, ref_ep, 3e-2, 5e-2)
 
   def test_bench_suite_invariants(self):
     """Benchmark suite covers all CORE_LLM ops, all 16 GGUF quants across GEMV/batch/GEMM/MoE, all categories, and zero uncategorized ops."""
@@ -1051,6 +1073,74 @@ class TestSlopKernelsUIR(unittest.TestCase):
       self.assertLess(float(ref_lg[pos].max() - ref_lg[pos, tok]), 0.05)
     np.testing.assert_allclose(lg_r, ref_lg[9], rtol=3e-2, atol=6e-2)
     self.assertLess(float(ref_lg[9].max() - ref_lg[9, tok_r]), 0.05)
+
+  def test_qwen4exp_jits_shard2(self):
+    if _amd_target() is None or not DEV.interface.startswith("MOCK"): self.skipTest("MOCK AMD required")
+    from unittest.mock import patch
+    from tinygrad.llm.model import Transformer
+    from slopkernels.models import qwen4exp as qwen4_mod
+    from slopkernels.specs.qwen4exp import Qwen4ExpConfig, qwen4exp_spec
+    rng = np.random.default_rng(313)
+    D, H_e, H_sh, E_n, K_e, C_hc, R_hc = 64, 64, 64, 2, 2, 4, 32
+    H, H_kv, D_h, R_d, H_k, H_v, D_k, K_c = 2, 2, 64, 32, 2, 4, 32, 4
+    H_i, D_i, kp_i, idx_topk, V, PV, ctx = 2, 64, 4, 16, 12, 16, 16
+    conv_ch, vd = (2 * H_k + H_v) * D_k, H_v * D_k
+    kv = {"general.architecture": "qwen4exp", "qwen4exp.block_count": 2, "qwen4exp.embedding_length": D,
+          "qwen4exp.expert_feed_forward_length": H_e, "qwen4exp.expert_shared_feed_forward_length": H_sh,
+          "qwen4exp.expert_count": E_n, "qwen4exp.expert_used_count": K_e, "qwen4exp.attention.head_count": H,
+          "qwen4exp.attention.head_count_kv": H_kv, "qwen4exp.attention.key_length": D_h, "qwen4exp.rope.dimension_count": R_d,
+          "qwen4exp.rope.freq_base": 10000.0, "qwen4exp.vocab_size": V, "qwen4exp.context_length": ctx,
+          "qwen4exp.attention.layer_norm_rms_epsilon": 1e-6, "qwen4exp.full_attention_interval": 2,
+          "qwen4exp.attention.compress_ratios": [0, kp_i], "qwen4exp.ssm.conv_kernel": K_c, "qwen4exp.ssm.group_count": H_k,
+          "qwen4exp.ssm.state_size": D_k, "qwen4exp.ssm.time_step_rank": H_v, "qwen4exp.ssm.inner_size": vd,
+          "qwen4exp.hyper_connection.count": C_hc, "qwen4exp.hyper_connection.low_rank": R_hc,
+          "qwen4exp.attention.indexer.head_count": H_i, "qwen4exp.attention.indexer.key_length": D_i,
+          "qwen4exp.attention.indexer.top_k": idx_topk, "tokenizer.ggml.tokens": [str(i) for i in range(V)]}
+    entries, w_ref, _add_q, _add_f = self._fake_gguf_builders(rng)
+    def _add_q2(name:str, shape:tuple[int, ...]):
+      n_el = int(np.prod(shape))
+      raw = np.zeros((n_el // 64, 18), dtype=np.uint8)
+      raw[:, :2], raw[:, 2:] = np.array([0.05], dtype=np.float16).view(np.uint8), rng.integers(0, 256, size=(n_el // 64, 16), dtype=np.uint8)
+      q = (((raw[:, 2:, None] >> np.array([0, 2, 4, 6], dtype=np.uint8)) & 3).reshape(-1, 64).astype(np.int8) - 1)
+      w_ref[name] = Tensor((q.astype(np.float32) * np.float32(np.float16(0.05))).reshape(shape), device="CPU").realize()
+      entries[name] = (Tensor(raw.reshape(-1), device="CPU"), shape, 42)
+    for k, o, inf in (("token_embd", PV, D), ("output", PV, D), ("output_hc_down", R_hc, C_hc * D), ("output_hc_up", C_hc * D, R_hc)):
+      _add_q(k + ".weight", o, inf)
+    _add_f("output_hc_norm.weight", (C_hc * D,))
+    for i in range(2):
+      p = f"blk.{i}."
+      for hk in ("hc_attn", "hc_ffn"):
+        _add_f(p + f"{hk}_norm.weight", (C_hc * D,))
+        _add_q(p + f"{hk}_down.weight", R_hc, C_hc * D)
+        _add_f(p + f"{hk}_inject.weight", (C_hc, C_hc * D), 0.0, 0.1)
+        _add_q(p + f"{hk}_up.weight", C_hc * D, R_hc)
+      _add_f(p + "ffn_gate_inp.weight", (E_n, D), 0.0, 0.4)
+      _add_f(p + "ffn_gate_inp_shexp.weight", (D,), 0.0, 0.1)
+      for k, s in (("ffn_gate_exps", (E_n, H_e, D)), ("ffn_up_exps", (E_n, H_e, D)), ("ffn_down_exps", (E_n, D, H_e))): _add_q2(p + k + ".weight", s)
+      for k, o, inf in (("ffn_gate_shexp", H_sh, D), ("ffn_up_shexp", H_sh, D), ("ffn_down_shexp", D, H_sh)): _add_q(p + k + ".weight", o, inf)
+      if i == 0:
+        for k, o, inf in (("attn_qkv", conv_ch, D), ("attn_gate", vd, D), ("ssm_out", D, vd)): _add_q(p + k + ".weight", o, inf)
+        for k, s in (("ssm_beta.weight", (H_v, D)), ("ssm_alpha.weight", (H_v, D)), ("ssm_dt.bias", (H_v,)), ("ssm_conv1d.weight", (conv_ch, K_c))):
+          _add_f(p + k, s, 0.0, 0.2)
+        _add_f(p + "ssm_a", (H_v,), -0.5, 0.1)
+        _add_f(p + "ssm_norm.weight", (D_k,))
+      else:
+        for k in ("attn_q_norm", "attn_k_norm"): _add_f(p + k + ".weight", (D_h,))
+        for k, o, inf in (("attn_q", 2*H*D_h, D), ("attn_k", H_kv*D_h, D), ("attn_v", H_kv*D_h, D), ("attn_output", D, H*D_h)):
+          _add_q(p + k + ".weight", o, inf)
+    cfg = Qwen4ExpConfig.from_kv(kv, w_ref, max_context=ctx)
+    spy, lg_buf = self._spy_logits(qwen4_mod, V)
+    with patch("tinygrad.llm.model.gguf_parse", return_value=(kv, entries)), spy, Context(SLOP=2):
+      model, _ = Transformer.from_gguf("fake.gguf", max_context=ctx, shard=2)
+      prompt = [int(x) for x in np.random.default_rng(29).integers(0, V, size=2)]
+      got, got_lg = list(prompt), []
+      gen = model.generate(got, temperature=0.0)
+      for _ in range(2):
+        next(gen)
+        got_lg.append(lg_buf.numpy()[0].copy())
+    ref_lg = qwen4exp_spec(Tensor([got[:-1]], dtype=dtypes.int32, device="CPU"), w_ref, cfg)[0, :, :V].numpy()
+    np.testing.assert_allclose(np.stack(got_lg), ref_lg[len(prompt) - 1:], rtol=3e-2, atol=6e-2)
+    for tok, row in zip(got[len(prompt):], ref_lg[len(prompt) - 1:]): self.assertLess(float(row.max() - row[tok]), 0.05)
 
   @unittest.skipIf(DEV.interface.startswith("MOCK"), "slow on MOCKGPU")
   def test_qwen4exp_qsa_and_f16_wmma(self):

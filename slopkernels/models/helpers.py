@@ -13,13 +13,20 @@ def prefill_sizes(max_context:int, chunk_sizes:tuple[int, ...]|None) -> tuple[tu
   return cs_list, max_context + max(cs_list, default=1) - 1, round_up(max_context, 64)
 
 def embed(w:Tensor, idx:Tensor) -> Tensor:
-  if w.uop.axis is None:
-    if isinstance(idx.numel(), int) and (fp := find_packed(w, int(w.shape[-1]))) is not None:
-      qt, raw = fp
-      rb = int(raw.numel()) // int(w.shape[0])
-      sel = raw.reshape(int(w.shape[0]), rb)[idx].contiguous().flatten()
-      return ggml_data_to_tensor(sel, int(idx.numel()) * int(w.shape[-1]), qt).cast(w.dtype).reshape(*idx.shape, int(w.shape[-1]))
-    return w[idx]
+  if isinstance(idx.numel(), int) and (fp := find_packed(w, int(w.shape[-1]))) is not None:
+    qt, raw = fp
+    V, D, rb = int(w.shape[0]), int(w.shape[-1]), int(raw.numel()) // int(w.shape[0])
+    if w.uop.axis is None:
+      sel = raw.reshape(V, rb)[idx].contiguous().flatten()
+      return ggml_data_to_tensor(sel, int(idx.numel()) * D, qt).cast(w.dtype).reshape(*idx.shape, D)
+    if w.uop.axis == 0 and isinstance(w.device, tuple):
+      n, lv = len(w.device), V // len(w.device)
+      off = (Tensor.arange(n, dtype=dtypes.int32) * lv).shard(w.device, 0).reshape(n, *((1,) * idx.ndim))
+      loc, ok = (idx - off).clip(0, lv - 1), (idx >= off) & (idx < off + lv)
+      sel = raw.reshape(n, lv, rb).gather(1, loc.reshape(n, -1, 1).expand(n, int(idx.numel()), rb)).contiguous().flatten()
+      dec = ggml_data_to_tensor(sel, n * int(idx.numel()) * D, qt).cast(w.dtype).reshape(n, *idx.shape, D)
+      return ok.unsqueeze(-1).where(dec, 0).sum(0)
+  if w.uop.axis is None: return w[idx]
   return (Tensor.arange(w.shape[0]) == idx.unsqueeze(-1)).unsqueeze(-1).where(w, 0).sum(-2, dtype=w.dtype)
 
 def kv_update(cache:Tensor, kv:Tensor, sp:int|UOp, ring:int=0) -> Tensor:

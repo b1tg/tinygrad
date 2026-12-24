@@ -95,6 +95,10 @@ def gated_delta_prefill(q:Tensor, k:Tensor, v:Tensor, beta:Tensor, alpha:Tensor,
   return Tensor(out.after(kern.call(out, *srcs, sp, UOp.const(T))))
 
 def reference_weight(packed:np.ndarray, ggml_type:int, *shape:int) -> np.ndarray:
+  if ggml_type == 42:
+    b = packed.reshape(-1, 18)
+    q = ((b[:, 2:, None] >> np.array([0, 2, 4, 6], dtype=np.uint8)) & 3).reshape(-1, 64).astype(np.int8) - 1
+    return (b[:, :2].copy().view(np.float16).astype(np.float32) * q).reshape(shape)
   from gguf import GGMLQuantizationType, dequantize
   return dequantize(packed.ravel(), GGMLQuantizationType(ggml_type)).reshape(shape)
 
@@ -111,6 +115,7 @@ class TestQ8Quantize(unittest.TestCase):
       packed[:, 82:84] = np.array([0.0002], dtype=np.float16).view(np.uint8)
     elif ggml_type == 39: packed.reshape(-1, 17)[:, 0] = rng.integers(122, 128, packed.size // 17)
     elif ggml_type == 40: packed.reshape(-1, 36)[:, :4] = rng.integers(0x18, 0x20, (packed.size // 36, 4))
+    elif ggml_type == 42: packed.reshape(-1, 18)[:, :2] = np.array([0.001], dtype=np.float16).view(np.uint8)
     elif ggml_type in SMALL_BLOCK_QUANTS:
       packed.reshape(-1, SMALL_BLOCK_QUANTS[ggml_type][1] * 2)[:, :2] = np.array([0.001], dtype=np.float16).view(np.uint8)
     else: packed[:, :2] = np.array([0.001], dtype=np.float16).view(np.uint8)
@@ -190,6 +195,8 @@ class TestQ8Quantize(unittest.TestCase):
   def test_mxfp4_linear_wmma(self): self._test_quant_linear(39, 136, in_features=288, token_counts=(16,))
   def test_nvfp4_linear(self): self._test_quant_linear(40, 144, in_features=320, out_features=16, token_counts=(1,))
   def test_nvfp4_linear_gemm(self): self._test_quant_linear(40, 144, in_features=320, out_features=16, token_counts=(16,))
+  def test_q5_0_linear(self): self._test_quant_linear(6, 176, in_features=320, out_features=16, token_counts=(1, 16))
+  def test_q2_0_linear(self): self._test_quant_linear(42, 72, in_features=320, out_features=16, token_counts=(1, 16))
 
   @contextlib.contextmanager
   def _assert_wmma_only(self):
