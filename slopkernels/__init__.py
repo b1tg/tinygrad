@@ -178,8 +178,8 @@ def _b_qgemv() -> UOp:
                                          _p(8, (2,), "i32"), out_features=outf, in_features=inf, ggml_type=qt, x_share=xs, tm=tm_cdna)
   k_moe_cdna_pipe = UOp.sink(k_cdna_m.call(p_out, p_raw, p_x, p_grid, *_route_call(28)))
   k_iq4_lds = _gguf._iq4_lds_gemv_kernel(p_out, p_raw, p_x, outf, inf, arch)
-  cond_iq4_lds = ((arch.eq(12) | (arch.eq(11) & (inf >= 8192))) & is_moe.logical_not() & gr.eq(0) &
-                  tok.eq(1) & tok.eq(xrows) & qt.eq(_gguf.IQ4_XS) & (inf >= 2048))
+  cond_iq4_lds = ((arch >= 11) & is_moe.logical_not() & gr.eq(0) & tok.eq(1) & tok.eq(xrows) & qt.eq(_gguf.IQ4_XS)
+                  & (inf >= arch.eq(11).where(8192, 2048)))
   k_sel = UOp(Ops.WHERE, src=(cond_sdot4, k_sdot4_pipe, UOp(Ops.WHERE, src=(cond_iq4_lds, k_iq4_lds, k_direct))))
   return UOp(Ops.WHERE, src=(cond_moe_cdna, k_moe_cdna_pipe, UOp(Ops.WHERE, src=(cond_moe_fp8, k_moe_fp8_pipe, UOp(Ops.WHERE, src=(
     cond_moe_sdot, k_moe_sdot_pipe, UOp(Ops.WHERE, src=(cond_moe_r3, k_moe_r3_pipe, k_sel))))))))
@@ -406,19 +406,17 @@ def _b_gdn_ab(x_dt:str) -> UOp:
                                  valid_tokens=_v(7, "valid_tokens"), H_v=hv, D=d, dpp=dpp)
 
 def _b_gdn_conv_qknorm() -> UOp:
-  tok, hk, hv, dh, kc, qs = _t("tokens"), _t("H_k", 1, 256), _t("H_v", 1, 256), _t("D_h", 32, 256), _t("K_conv", 2, 16), _t("qkv_stride", 32)
+  tok, hk, hv, dh, kc = _t("tokens"), _t("H_k", 1, 256), _t("H_v", 1, 256), _t("D_h", 32, 256), _t("K_conv", 2, 16)
   conv_ch = (2 * hk + hv) * dh
   return _amd._amd_gdn_conv_qknorm_kernel(_p(0, (1, hk, tok, dh), "f32"), _p(1, (1, hk, tok, dh), "f32"), _p(2, (1, hv, tok, dh), "f32"),
-                                          _p(3, (1, kc - 1, conv_ch), "f32"), _p(4, (tok, qs), "f32"), _p(5, (conv_ch, kc), "f32"),
+                                          _p(3, (1, kc - 1, conv_ch), "f32"), _p(4, (tok, conv_ch), "f32"), _p(5, (conv_ch, kc), "f32"),
                                           start_pos=_v(6, "start_pos"), valid_tokens=_v(7, "valid_tokens"),
                                           H_k=hk, H_v=hv, D_h=dh, K_conv=kc, dpp=_t("arch", 9, 12) >= 11)
 
 def _b_gdn_norm_gate(z_dt:str) -> UOp:
-  tok, hv, dv, gs, go = _t("tokens"), _t("H_v", 1, 256), _t("D_v", 32, 256), _t("gate_stride", 32), _t("gate_off", 0)
-  eps, sg, dpp = _t("eps", 0.0, 1.0, dtypes.float32), _t("silu_gate", 0, 1), _t("arch", 9, 12) >= 11
-  return _amd._amd_gdn_norm_gate_kernel(_p(0, (tok, hv * dv), z_dt), _p(1, (1, hv, tok, dv), "f32"), _p(2, (tok, gs), "f32"),
-                                        _p(3, (dv,), "f32"), valid_tokens=_v(4, "valid_tokens"),
-                                        H_v=hv, D_v=dv, eps=eps, silu_gate=sg, gate_off=go, dpp=dpp)
+  tok, hv, dv, eps, dpp = _t("tokens"), _t("H_v", 1, 256), _t("D_v", 32, 256), _t("eps", 0.0, 1.0, dtypes.float32), _t("arch", 9, 12) >= 11
+  return _amd._amd_gdn_norm_gate_kernel(_p(0, (tok, hv * dv), z_dt), _p(1, (1, hv, tok, dv), "f32"), _p(2, (tok, hv * dv), "f32"),
+                                        _p(3, (dv,), "f32"), valid_tokens=_v(4, "valid_tokens"), H_v=hv, D_v=dv, eps=eps, dpp=dpp)
 
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
