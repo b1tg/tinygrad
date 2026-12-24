@@ -57,6 +57,23 @@ class TestBuffer(unittest.TestCase):
       self.assertEqual(free.call_count, 2)
       self.assertFalse(alloc.cache)
 
+  def test_map_oom_frees_cache(self):
+    with Context(LRU=1):
+      src_alloc, dst_alloc = type(Device["PYTHON"].allocator)(Device["PYTHON"]), type(Device["PYTHON"].allocator)(Device["PYTHON"])
+      b1, b2 = Buffer("PYTHON", 8, allocator=src_alloc).allocate(), Buffer("PYTHON", 16, allocator=src_alloc).allocate()
+      b1.deallocate()
+      self.assertTrue(src_alloc.cache)
+      def fake_map(buf):
+        if src_alloc.cache: raise MemoryError("kfd userptr limit")
+        return buf.get_storage()
+      with patch.object(dst_alloc, "_map", side_effect=fake_map) as m:
+        dst_alloc.map(b2)
+      self.assertEqual(m.call_count, 2)
+      self.assertFalse(src_alloc.cache)
+      with patch.object(dst_alloc, "_map", side_effect=RuntimeError("unaligned")) as m:
+        with self.assertRaises(RuntimeError): dst_alloc.map(b2)
+      self.assertEqual(m.call_count, 1)
+
 @unittest.skipIf(Device.DEFAULT in {"WEBGPU", "CL"}, "subbuffer not supported")
 class TestSubBuffer(unittest.TestCase):
   def setUp(self):

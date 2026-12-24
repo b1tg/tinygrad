@@ -254,7 +254,8 @@ class Allocator(Generic[DeviceType]):
 
     spec = options if options is not None else BufferSpec()
     try: return self._alloc(size, spec)
-    except (RuntimeError, MemoryError): self.free_cache()
+    except (RuntimeError, MemoryError):
+      for alloc in {self, *(d.allocator for d in list(Device._opened_devices.values()))}: alloc.free_cache()
     try: return self._alloc(size, spec)
     except (RuntimeError, MemoryError) as e: raise MemoryError(f"Allocation of {size_to_str(size)} failed on {self.dev.device}. "
                                                                f"Used: {size_to_str(GlobalCounters.mem_used_per_device[self.dev.device])}") from e
@@ -278,7 +279,11 @@ class Allocator(Generic[DeviceType]):
     for dev, mb in storage.maps.items(): dev.allocator._unmap(mb)
     if options.external_ptr is None: self._free(storage, options)
 
-  def map(self, buf:Buffer) -> BufferStorage: return self._map(buf.ensure_allocated())
+  def map(self, buf:Buffer) -> BufferStorage:
+    try: return self._map(buf.ensure_allocated())
+    except MemoryError:
+      for alloc in {self, buf.allocator, *(d.allocator for d in list(Device._opened_devices.values()))}: alloc.free_cache()
+      return self._map(buf.ensure_allocated())
 
   # implemented by the runtime
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage: raise NotImplementedError("need alloc")
