@@ -501,13 +501,15 @@ def _b_qsa_sparse_attn() -> UOp:
   sc, sel = UOp.alloc((tok, Np), dtypes.float32, slot=0), UOp.alloc((tok, Kp), dtypes.int32, slot=1)
   sp_t, vt_t = _v(2, "start_pos"), _v(3, "valid_tokens")
   active_p = ((_amd._unbind(sp_t) + _amd._unbind(vt_t).minimum(tok).maximum(1)) // kp).minimum(Np)
-  k_sc = _amd._amd_qsa_scores_kernel(_p(0, (tok, Np), "f32"), _p(1, (tok, Hi, Di), "f32"), _p(2, (1, Np, Di), "f32"),
-                                     start_pos=_v(3, "start_pos"), valid_tokens=_v(4, "valid_tokens"),
-                                     H_i=Hi, D_i=Di, kpool=kp, K_pools=Kp, dpp=dpp)
+  sc_p = (_p(0, (tok, Np), "f32"), _p(1, (tok, Hi, Di), "f32"), _p(2, (1, Np, Di), "f32"))
+  sc_kw = dict(start_pos=_v(3, "start_pos"), valid_tokens=_v(4, "valid_tokens"), H_i=Hi, D_i=Di, kpool=kp, K_pools=Kp)
+  k_sc, k_sc_w = _amd._amd_qsa_scores_kernel(*sc_p, **sc_kw, dpp=dpp), _amd._amd_qsa_scores_wmma_kernel(*sc_p, **sc_kw)
   k_tk = _amd._indexer_topk_kernel(_p(0, (tok, Kp), "i32"), _p(1, (tok, Np), "f32"), (active_p > Kp).where(active_p, 0), k_out=Kp, dpp=dpp)
-  cs_done = k_sc.call(sc, p_iq, p_kp, sp, vt)
-  tk_done = k_tk.call(sel, sc.after(cs_done), sp, vt)
-  sel_r = sel.after(tk_done)
+  def _sel_from(ks:UOp) -> UOp:
+    cs = ks.call(sc, p_iq, p_kp, sp, vt)
+    return sel.after(k_tk.call(sel, sc.after(cs), sp, vt))
+  sel_r, sel_w = _sel_from(k_sc), _sel_from(k_sc_w)
+  use_sc_wmma = arch.eq(11) & (tok >= 16)
   k_p1 = _amd._amd_qsa_flash_partial_kernel(p_out, None, _p(1, (1, H, tok, Dh), "f16"), _p(2, (2, 1, Hkv, Nkv, Dh), "f16"),
                                             _p(3, (tok, Kp), "i32"), start_pos=_v(4, "start_pos"), valid_tokens=_v(5, "valid_tokens"),
                                             H_kv=Hkv, G=G, d_blks=db, kpool=kp, K_pools=Kp, C=UOp.const(1, dtypes.weakint), dpp=dpp)
@@ -534,11 +536,14 @@ def _b_qsa_sparse_attn() -> UOp:
   k_cb = _amd._amd_qsa_flash_combine_kernel(p_out, _p(1, (1, H, C, Dh), "f16"), _p(2, (1, H, C, 2), "f32"), H=H, D_h=Dh, C=C, dpp=dpp)
   cp = k_pc.call(part, stats, p_q, p_kv, sel_r, sp, vt)
   c_fa = k_fa.call(p_out.reshape((H, tok, Dh)), p_q.reshape((H, tok, Dh)), p_kv, sp, vt)
-  k_fa_wmma_pipe = UOp.sink(k_wmma.call(p_out.after(c_fa), p_q, p_kv, sel_r, sp, vt))
+  k_fa_wmma_pipe = UOp.sink(k_wmma.call(p_out.after(c_fa), p_q, p_kv, sel_w, sp, vt))
+  k_w_pipe = UOp(Ops.WHERE, src=(use_sc_wmma, UOp.sink(k_wmma.call(p_out, p_q, p_kv, sel_w, sp, vt)),
+                                 UOp.sink(k_wmma.call(p_out, p_q, p_kv, sel_r, sp, vt))))
+  k_p1_pipe = UOp(Ops.WHERE, src=(use_sc_wmma, UOp.sink(k_p1.call(p_out, p_q, p_kv, sel_w, sp, vt)),
+                                  UOp.sink(k_p1.call(p_out, p_q, p_kv, sel_r, sp, vt))))
   return UOp(Ops.WHERE, src=(C > 1, UOp.sink(k_cb.call(p_out, part.after(cp), stats.after(cp))),
                              UOp(Ops.WHERE, src=(use_fa_wmma, k_fa_wmma_pipe,
-                                                 UOp(Ops.WHERE, src=(use_wmma, UOp.sink(k_wmma.call(p_out, p_q, p_kv, sel_r, sp, vt)),
-                                                                     UOp.sink(k_p1.call(p_out, p_q, p_kv, sel_r, sp, vt))))))))
+                                                 UOp(Ops.WHERE, src=(use_wmma, k_w_pipe, k_p1_pipe))))))
 
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},

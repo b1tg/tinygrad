@@ -303,11 +303,11 @@ class TestSlopKernelsUIR(unittest.TestCase):
   def test_exact_indexer_topk(self):
     dev, tgt = self._require_amd()
     from tinygrad.llm.model import topk_mask
-    sc_t = np.random.default_rng(43).standard_normal((4, 2048)).astype(np.float32)
+    sc_t = np.random.default_rng(43).standard_normal((4, 2560)).astype(np.float32)
     sc_t[0, 3:7], sc_t[1, 10:20], sc_t[2, ::3], sc_t[3, ::4] = -np.inf, 1.5, -np.inf, 1.5
     sc = _rt(sc_t)
-    for n_cols in (0, 12, 500, 2048):
-      tk_got = _krun("amd_indexer_topk", (4, 32), dev, sc, UOp.const(n_cols), dtype=dtypes.int32, rows=4, N=2048, k=32, arch=tgt[0]).numpy()
+    for n_cols in (0, 12, 500, 2560):
+      tk_got = _krun("amd_indexer_topk", (4, 32), dev, sc, UOp.const(n_cols), dtype=dtypes.int32, rows=4, N=2560, k=32, arch=tgt[0]).numpy()
       for r in range(4):
         vg, fin = tk_got[r][tk_got[r] >= 0], np.flatnonzero(np.isfinite(sc_t[r, :n_cols]))
         np.testing.assert_array_equal(np.sort(vg), np.sort(fin[np.argsort(-sc_t[r, fin], kind="stable")[:min(len(fin), 32)]]))
