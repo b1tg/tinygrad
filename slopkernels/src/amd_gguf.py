@@ -200,10 +200,10 @@ def _direct_group_dot_fn(raw:UOp, base:UOp, sub:UOp, qt:int, grid:UOp|None, wr:U
   def st_v(v:UOp) -> UOp:
     arr = UOp.alloc(v.shape, dtypes.uint32, addrspace=AddrSpace.REG)
     return arr.after(arr.after(*deps).store(v))
-  def _by_dpp(dpp_fn:Callable[[], UOp], fb_fn:Callable[[], UOp]) -> UOp:
-    if dpp is True: return dpp_fn()
-    if dpp is False: return fb_fn()
-    return UOp(Ops.WHERE, src=(dpp, dpp_fn(), fb_fn()))
+  def _by_dpp(dpp_fn:Callable[[], UOp], fb_fn:Callable[[], UOp], cond:bool|UOp=dpp) -> UOp:
+    if cond is True: return dpp_fn()
+    if cond is False: return fb_fn()
+    return UOp(Ops.WHERE, src=(cond, dpp_fn(), fb_fn()))
   def iq2_wh2(gw:UOp, s4:UOp) -> tuple[UOp, UOp]:
     sel = (gw >> 4) & 0x03030303
     hi_b = _amd_byte_perm(z32, UOp.const(0x00514e48, dtypes.uint32), sel)
@@ -300,10 +300,12 @@ def _direct_group_dot_fn(raw:UOp, base:UOp, sub:UOp, qt:int, grid:UOp|None, wr:U
       b = UOp.const(-1152.0, dtypes.float32) * sc
       return put_sc(fill8(lambda j: _nibble_lut(pr[j % 4].load(), _sh((j // 4) * 4), IQ4NL_U8_LUT)), sc, sc, b, b)
     def _iq4_sc_fb() -> UOp:
-      sc = _iq4_scale(raw, base, sub, stream=False)
+      sc = _iq4_scale(raw, base, sub, stream=stream_w)
       b = UOp.const(-1152.0, dtypes.float32) * sc
       return put_sc(fill8(lambda j: _nibble_lut(pr[j % 4].load(), _sh((j // 4) * 4), IQ4NL_U8_LUT)), sc, sc, b, b)
-    return _by_dpp(_iq4_sc_dpp, _iq4_sc_fb)
+    if stream_w is True or dpp is False: return _iq4_sc_fb()
+    use_dpp = dpp if stream_w is False else (stream_w.logical_not() if dpp is True else dpp & stream_w.logical_not())
+    return _by_dpp(_iq4_sc_dpp, _iq4_sc_fb, use_dpp)
   if qt == MXFP4:
     pv = ld(raw[base + 1], 16).bitcast(dtypes.uint32)
     pr, sc = st_v(pv), _e8m0_halved(ld(raw[base], st=False))
@@ -427,7 +429,7 @@ def _direct_gemv_body(out:UOp, raw:UOp, x:UOp, grids:tuple[UOp, ...], out_featur
     rq = _qraw(raw, q)
     base = _gemv_base(q, rq.dtype.itemsize, row_base + r_i, grp, out_features, in_features, wg_g, group_rows)
     if gate is not None: base = gate(tok, base, q, rq.dtype.itemsize)
-    sw_q = stream_w if q in (Q4_K, Q8_0, IQ4_XS) else False
+    sw_q = stream_w if q in (Q4_K, Q5_K, Q8_0, IQ4_XS) else False
     return _direct_group_dot_fn(rq, base, grp % 8, q, grid_lds if (lds_grid and q == IQ3_XXS) else grid, wr, sc_r,
                                 stream_w=sw_q, lane=lane, deps=(s, r_i), dpp=dpp)
   fill_done = _qswitch(qt, [(q, _dot_for(q)) for q in qtypes])
