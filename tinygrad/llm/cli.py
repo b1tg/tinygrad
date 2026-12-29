@@ -86,7 +86,7 @@ def main():
   parser.add_argument("--jit", type=pathlib.Path, metavar="FILE", help="Load a model saved with --export, with the same --model")
   parser.add_argument("--shard", type=int, default=1, help="Tensor parallel device count")
   parser.add_argument("--draft", help="Draft model GGUF for speculative decoding")
-  parser.add_argument("--draft_tokens", type=int, default=3, help="Tokens drafted per speculative step")
+  parser.add_argument("--draft_tokens", type=int, default=None, help="Tokens drafted per speculative step")
   args = parser.parse_args()
   if args.benchmark: args.max_context = max(args.max_context, round_up(sum(args.benchmark)+1, 1024))
 
@@ -114,11 +114,11 @@ def main():
       spec_jit = jits.pop("spec", None)
       model = LLMRunner({int(cs):jit for cs, jit in jits.items()}, {**refs, "jit":Tensor(args.jit)}, args.max_context, recurrent=True, caches=caches,
                         ple_writes=ple_writes, spec_jit=spec_jit, n_draft=n_draft, vocab_size=len(kv['tokenizer.ggml.tokens']))
-    elif path.is_dir(): model, kv = Transformer.from_hf(path, args.max_context, shard=args.shard, max_slots=args.slots)
+    elif path.is_dir(): model, kv = Transformer.from_hf(path, args.max_context, shard=args.shard, n_draft=args.draft_tokens, max_slots=args.slots)
     else:
       draft = ggufs[1] if args.draft else None
-      model, kv = Transformer.from_gguf(ggufs[0], args.max_context, shard=args.shard, draft=draft, n_draft=args.draft_tokens,
-                                        max_slots=args.slots)
+      model, kv = Transformer.from_gguf(ggufs[0], args.max_context, shard=args.shard, draft=draft,
+                                        n_draft=3 if args.draft_tokens is None else args.draft_tokens, max_slots=args.slots)
   model_name = kv.get('general.name') or kv.get('general.basename') or kv.get('_name_or_path') or args.model
   file_sizes = [y.nbytes()*args.shard for y in UOp.sink(*[x.uop for x in nn.state.get_parameters(model)]).toposort() if y.op is Ops.BUFFER]
   print(f"loaded model \"{model_name}\" at {sum(file_sizes)*1e-9/(time.perf_counter()-st):.2f} GB/s with {sum(file_sizes):,} bytes "

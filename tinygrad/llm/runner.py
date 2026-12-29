@@ -26,7 +26,7 @@ class LLMRunner:
   def warmup(self, prefill:int=1):
     for cs in (1, *self._buckets):
       for i in range(2):
-        next(self.generate([i] * min(cs, self.max_context - 1), chunk_size=cs))
+        list(zip(range(2 if cs == 1 and self.spec_jit is not None else 1), self.generate([i] * min(cs, self.max_context - 1), chunk_size=cs)))
         self._cached_tokens.clear()
       if prefill != 1 and cs >= prefill: break
 

@@ -1312,15 +1312,18 @@ class Transformer(LLMRunner):
     return jit(tokens.contiguous(), temperature, *positions)
 
   @staticmethod
+  def _slop2_models(max_slots:int) -> tuple[Callable, Callable]:
+    assert not max_slots, "cache slots are not supported with SLOP=2"
+    try: from slopkernels.models import check_supported, load_model
+    except ImportError as e: raise RuntimeError("SLOP=2 requires the optional slopkernels package (not included in wheels)") from e
+    return check_supported, load_model
+
+  @staticmethod
   def from_gguf(gguf:Tensor|str|pathlib.Path|tuple[dict, dict], max_context:int|None=None, realize=bool(getenv("REALIZE", 0)),
                 shard:int=1, draft:Tensor|str|pathlib.Path|tuple[dict, dict]|None=None, n_draft:int=3,
                 max_slots:int=0) -> tuple[Transformer|LLMRunner, dict]:
     load_model: Callable|None = None
-    if SLOP == 2:
-      assert not max_slots, "cache slots are not supported with SLOP=2"
-      assert draft is None, "SLOP=2 is not supported with draft"
-      try: from slopkernels.models import check_supported, load_model
-      except ImportError as e: raise RuntimeError("SLOP=2 requires the optional slopkernels package (not included in wheels)") from e
+    if SLOP == 2: check_supported, load_model = Transformer._slop2_models(max_slots)
     # TODO: remove the need for copy to default device
     kv, entries = gguf if isinstance(gguf, tuple) else gguf_parse(gguf.to(None).realize() if isinstance(gguf, Tensor) else gguf)
     if draft is not None:
@@ -1330,7 +1333,7 @@ class Transformer(LLMRunner):
       kv.update({k: v for k, v in dkv.items() if k.startswith('dflash.')})
       entries.update({f"dflash.{k}": v for k, v in dentries.items()})
     arch = kv['general.architecture']
-    if load_model is not None: check_supported(arch, Device.DEFAULT)
+    if load_model is not None: check_supported(arch, Device.DEFAULT, draft=draft is not None)
     # kimi-k31 is kimi-k3 plus dsa indexers
     if arch == 'kimi-k31': arch, kv = 'kimi-k3', {k.replace('kimi-k31.', 'kimi-k3.', 1): v for k, v in kv.items()}
     kda, mla_nope = arch in ('kimi-linear', 'glm5-next', 'kimi-k3', 'bailingmoe3'), arch in ('kimi-linear', 'glm5-next', 'kimi-k3')
@@ -1374,7 +1377,7 @@ class Transformer(LLMRunner):
     # some models like Llama 3.2 don't have an output.weight, they just tie to the token_embd.weight
     if 'output.weight' not in state_dict: state_dict['output.weight'] = state_dict['token_embd.weight']
     if load_model is not None:
-      m = load_model(arch, kv, state_dict, max_context=max_context, ple_entry=ple_entry)
+      m = load_model(arch, kv, state_dict, max_context=max_context, ple_entry=ple_entry, n_draft=n_draft)
       if realize: Tensor.realize(*(s.replace(s.contiguous()) for s in nn.state.get_parameters(m)))
       return m, kv
 
@@ -1533,12 +1536,15 @@ class Transformer(LLMRunner):
 
   @staticmethod
   def from_hf(path:str|pathlib.Path, max_context:int|None=None,
-              realize=bool(getenv("REALIZE", 0)), shard:int=1, max_slots:int=0) -> tuple[Transformer, dict]:
+              realize=bool(getenv("REALIZE", 0)), shard:int=1, n_draft:int|None=None, max_slots:int=0) -> tuple[Transformer|LLMRunner, dict]:
+    check_supported, load_model = Transformer._slop2_models(max_slots) if SLOP == 2 else (None, None)
     path = pathlib.Path(path)
     cfg = json.loads((path/'config.json').read_text())
     assert cfg['architectures'][0] == 'GlmMoeDsaForCausalLM', "from_hf only supports glm-dsa checkpoints"
     assert shard >= 1 and cfg['num_attention_heads'] % shard == 0, "tensor parallel must divide the attention heads"
     devices = tuple(Device.canonicalize(f'{Device.DEFAULT}:{i}') for i in range(shard))
+    use_mtp = load_model is not None and n_draft != 0 and bool(cfg.get('num_nextn_predict_layers', 0))
+    if check_supported is not None: check_supported(cfg['model_type'], devices if shard > 1 else devices[0], draft=use_mtp)
     hf_names = {'token_embd.weight': 'model.embed_tokens.weight', 'output_norm.weight': 'model.norm.weight', 'output.weight': 'lm_head.weight',
                 'attn_norm.weight': 'input_layernorm.weight', 'ffn_norm.weight': 'post_attention_layernorm.weight',
                 'attn_q_a.weight': 'self_attn.q_a_proj.weight', 'attn_q_a_norm.weight': 'self_attn.q_a_layernorm.weight',
@@ -1548,22 +1554,24 @@ class Transformer(LLMRunner):
                 'indexer.attn_k.weight': 'self_attn.indexer.wk.weight', 'indexer.proj.weight': 'self_attn.indexer.weights_proj.weight',
                 'indexer.k_norm.weight': 'self_attn.indexer.k_norm.weight', 'indexer.k_norm.bias': 'self_attn.indexer.k_norm.bias',
                 'ffn_gate_inp.weight': 'mlp.gate.weight', 'exp_probs_b.bias': 'mlp.gate.e_score_correction_bias',
+                **{k: k for k in ('enorm.weight', 'hnorm.weight', 'eh_proj.weight', 'shared_head.norm.weight')},
                 **{f'ffn_{p}.weight': f'mlp.{p}_proj.weight' for p in ('gate', 'up', 'down')},
                 **{f'ffn_{p}_shexp.weight': f'mlp.shared_experts.{p}_proj.weight' for p in ('gate', 'up', 'down')},
                 **{f'ffn_{p}_exps.weight': f'mlp.experts.{{}}.{p}_proj.weight' for p in ('gate', 'up', 'down')}}
-    shard_axes = {**{w: 0 for w in ('token_embd.weight', 'output.weight', 'attn_q_b.weight', 'attn_k_b.weight', 'ffn_gate.weight', 'ffn_up.weight')},
-                  **{w: 1 for w in ('attn_output.weight', 'ffn_down.weight', 'ffn_gate_exps.weight', 'ffn_up_exps.weight')},
-                  **{w: 2 for w in ('ffn_down_exps.weight',)}}
+    shard_axes = {**{f'{w}.weight': 0 for w in 'token_embd output attn_q_b attn_k_b ffn_gate ffn_up ffn_gate_shexp ffn_up_shexp'.split()},
+                  **{f'{w}.weight': 1 for w in 'attn_output ffn_down ffn_down_shexp ffn_gate_exps ffn_up_exps eh_proj'.split()},
+                  'ffn_down_exps.weight': 2}
 
     global_names = ('token_embd.weight', 'output_norm.weight', 'output.weight')
     sources:dict[str, str|list[str]] = {k: hf_names[k] for k in global_names}
-    for layer in range(cfg['num_hidden_layers']):
+    for layer in range(cfg['num_hidden_layers'] + (1 if use_mtp else 0)):
       for key, source in hf_names.items():
-        if key in global_names or (key.startswith('indexer.') and cfg['indexer_types'][layer] != 'full'): continue
+        if key in global_names or (key.startswith('indexer.') and (cfg['indexer_types'][layer:layer+1] or ['full'])[0] != 'full'): continue
         source = f'model.layers.{layer}.' + source
         sources[f'blk.{layer}.{key}'] = [source.format(i) for i in range(cfg['n_routed_experts'])] if '{}' in source else source
     shard_map = {name: shard_axes[key] for name in sources if (key:=re.sub(r'^blk\.\d+\.', '', name)) in shard_axes}
     state_dict = hf_load(path, devices, sources, shard_map)
+    if load_model is not None: return load_model(cfg['model_type'], cfg, state_dict, max_context=max_context, n_draft=n_draft), cfg
     block_size = tuple(cfg['quantization_config']['weight_block_size'])
     nope, value = cfg['qk_nope_head_dim'], cfg['v_head_dim']
     step = math.gcd(block_size[0], nope, value)
