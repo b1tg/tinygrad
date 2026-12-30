@@ -81,9 +81,7 @@ class Estimates:
         buf = u
         while len(buf.src) and buf.op not in GroupOp.Defines: buf = buf.src[0]
         if buf.op is Ops.PARAM:
-          # u.src[0] is INDEX, cap at buffer size for re-reads (e.g. matmul)
-          accessed = mem.get((buf, u.op), 0) + u.src[0].max_numel() * u.src[0].dtype.itemsize * mults
-          mem[(buf, u.op)] = smin(accessed, buf.max_numel() * buf.dtype.itemsize)
+          mem[(buf, u.op)] = mem.get((buf, u.op), 0) + u.src[0].max_numel() * u.src[0].dtype.itemsize * mults
       if u.op is Ops.RANGE:
         mult_stack.append(mults)
         if u.dtype is not dtypes.void:  # unbounded loop, unknown trip count
@@ -101,7 +99,8 @@ class Estimates:
         flops += (mults * (2 if u.op is Ops.MULACC else 1)) * u.max_numel()
       elif u.op is Ops.WMMA and u not in excluded:
         flops += 2 * prod(u.arg[0]) // u.arg[2] * mults
-    return Estimates(flops, lds, sum(mem.values())).simplify()
+    # cap each buffer at its size for re-reads (e.g. matmul)
+    return Estimates(flops, lds, sum(smin(v, b.max_numel() * b.dtype.itemsize) for (b, _), v in mem.items())).simplify()
 
 class Renderer:
   target: Target

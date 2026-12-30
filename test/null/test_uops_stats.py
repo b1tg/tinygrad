@@ -106,6 +106,15 @@ class TestUOpsStats(unittest.TestCase):
     prg = to_program(buf.index(i*(i+1)//2+j).store(j).end(j, i).sink(arg=KernelInfo()), X86Renderer(Target("CPU", arch="x86_64")))
     self.assertEqual(prg.src[0].arg.estimates.lds, 3*3*4)
 
+  def test_many_symbolic_loads_flat_smin(self):
+    from tinygrad.uop.uir import render_uir, parse_uir
+    buf = UOp.param(0, dtypes.float32, 1024)
+    r = UOp.range(UOp.variable("n", 1, 64), 0)
+    loads = [buf.index(i).load() for i in range(250)]
+    est = Estimates.from_uops((r, *loads, UOp.group(*loads).end(r)))
+    g = UOp.sink(UOp.const(1), arg=KernelInfo(estimates=est))
+    self.assertEqual(parse_uir(render_uir(g, color=False)), g)
+
   def test_simple_add(self):
     a = Tensor.empty(100,100)
     b = Tensor.empty(100,100)
