@@ -169,21 +169,27 @@ def jit_save(jit:_TinyJit|dict[str, _TinyJit], fn:str, metadata:dict[str, str]|N
   if any(b.on_disk() for b in bufs): raise JitError("cannot save a JIT that reads from DISK")
   names = {t.uop.storage_base:name for name,t in get_state_dict(refs).items()}
   externs = {b:(e:=b.as_extern(-1-i)).replace(arg=replace(e.arg, name=names.get(b))) for i,b in enumerate(bufs)}
-  weights = {str(e.arg.slot):Tensor(b.unshard(0) if isinstance(b.device, tuple) else b) for b,e in externs.items() if b not in names}
-  uir = render_uir(captured.substitute(externs, walk=True), color=False)
+  weights = {str(e.arg.slot):Tensor(b.unshard(0) if isinstance(b.device, tuple) else b)
+             for b,e in sorted(externs.items(), key=lambda x: (isinstance(x[0].device, tuple), x[0].device)) if b not in names}
+  uir = render_uir(captured.substitute(externs, walk=True), color=False, blobs=(blobs:=bytearray()))
+  if blobs: weights["blobs"] = Tensor(bytes(blobs), device="CPU")
   safe_save(weights, fn, {**(metadata or {}), "jit":uir}, align=256)
 
 @disable_gc()
 def jit_load(fn:str, refs:Any=None) -> Any:
   file, start, header = safe_load_metadata(fn)
-  captured, data = parse_uir(header["__metadata__"]["jit"]), file[start:]
+  data = file[start:]
+  captured = parse_uir(header["__metadata__"]["jit"], blobs=data[slice(*header["blobs"]["data_offsets"])].data() if "blobs" in header else None)
   externs = [e for e in captured.toposort() if e.op is Ops.EXTERN and e.arg.slot < 0]
   state = get_state_dict(refs)
 
   spans = {e:tuple(header[str(e.arg.slot)]["data_offsets"]) for e in externs if e.arg.name is None}
-  extern_of = {e.device:e for e in spans}
-  staged = {device:data.to(device).realize() for device,e in extern_of.items() if isinstance(device, str) and e.contiguous_view() is not None}
-  weights = {e:staged.get(e.device, data).shrink((span,)).shard(to_tuple(e.device), 0) for e,span in spans.items()}
+  by_dev: dict[Any, list[tuple[int, int]]] = {}
+  for e,span in spans.items():
+    if not isinstance(e.device, str) or e.device in by_dev or e.contiguous_view() is not None: by_dev.setdefault(e.device, []).append(span)
+  staged = {d:(lo:=min(a for a,_ in s), data[lo:max(b for _,b in s)].to(d if isinstance(d, str) else "CPU").realize()) for d,s in by_dev.items()}
+  weights = {e:(staged[e.device][1][a-staged[e.device][0]:b-staged[e.device][0]] if e.device in staged else data[a:b]).shard(to_tuple(e.device), 0)
+             for e,(a,b) in spans.items()}
   weights |= {e:state[e.arg.name].to(e.device) for e in externs if e.arg.name is not None}
   if weights: Tensor.realize(*weights.values())
 

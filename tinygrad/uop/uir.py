@@ -90,7 +90,7 @@ def _render_arg(x:UOp, ref:Callable[[UOp], str|None]=lambda _: None) -> str:
   key = _arg_key.get(x.op, "arg")
   return f"{key}={_val(a, key in _named_keys, ref)}"
 
-def render_uir(root:UOp|list[UOp], color:bool=True) -> str:
+def render_uir(root:UOp|list[UOp], color:bool=True, blobs:bytearray|None=None) -> str:
   """one line per UOp: %id = op src src key=value"""
   nodes = [u for u in (root.toposort(enter_calls=True) if isinstance(root, UOp) else root) if not _inline(u)]
   table = {u:i for i,u in enumerate(nodes)}
@@ -100,7 +100,10 @@ def render_uir(root:UOp|list[UOp], color:bool=True) -> str:
   lines = []
   for i,u in enumerate(nodes):
     # a UOp in an arg is its %id if it has an earlier line
-    arg = _render_arg(u, lambda v: f"%{table[v]}" if table.get(v, i) < i else None)
+    if blobs is not None and u.op is Ops.BINARY and isinstance(u.arg, bytes) and u.arg:
+      arg = f"arg=[{len(blobs)} {len(blobs)+len(u.arg)}]"
+      blobs.extend(u.arg)
+    else: arg = _render_arg(u, lambda v: f"%{table[v]}" if table.get(v, i) < i else None)
     op_str = colored(u.op.name.lower(), uops_colors.get(u.op)) if color else u.op.name.lower()
     lines.append(" ".join([f"%{i} = {op_str}", *map(src_str, u.src)] + ([arg] if arg else [])))
   # an inline root has no line of its own, so it's a literal value
@@ -134,7 +137,7 @@ def _eval(expr:str) -> Any:
 
 _tuple_keys = {Ops.RANGE: {"slot", "axis"}, Ops.REDUCE: {"op", "pop"}, Ops.ALLREDUCE: {"op", "device"}}
 
-def _build(name:str, srcs:tuple[UOp, ...], kv:dict[str, Any]) -> UOp:
+def _build(name:str, srcs:tuple[UOp, ...], kv:dict[str, Any], blobs:memoryview|bytes|None=None) -> UOp:
   """make the UOp for `name srcs key=value`. any op's arg can be a lone arg="""
   if (op:=_ops.get(name)) is None: raise ValueError(f"unknown op {name!r}")
   struct = _struct_args.get(op)
@@ -142,7 +145,8 @@ def _build(name:str, srcs:tuple[UOp, ...], kv:dict[str, Any]) -> UOp:
   if set(kv) - keys and set(kv) != {"arg"}: raise ValueError(f"{name} has no {sorted(set(kv) - keys)}, its args are {sorted(keys)}")
   if "target" in kv: kv["target"] = Target.parse(kv["target"])   # a Target is written as its string
   arg: Any = None
-  if set(kv) == {"arg"}: arg = kv["arg"]
+  if set(kv) == {"arg"}:
+    arg = bytes(blobs[kv["arg"][0]:kv["arg"][1]]) if op is Ops.BINARY and blobs is not None and isinstance(kv["arg"], tuple) else kv["arg"]
   elif op is Ops.RANGE:
     slot = kv["slot"]
     arg = (kv.get("axis", AxisType.LOOP), *(slot if isinstance(slot, tuple) else (slot,)))
@@ -152,7 +156,7 @@ def _build(name:str, srcs:tuple[UOp, ...], kv:dict[str, Any]) -> UOp:
   elif kv: arg = kv[_arg_key[op]]
   return UOp(op, srcs, arg)
 
-def parse_uir(text:str) -> UOp:
+def parse_uir(text:str, blobs:memoryview|bytes|None=None) -> UOp:
   """parse UIR text into a UOp graph: render_uir's output, or hand-written UIR like studentgrad's.
   a program is `%name = value` assignments and its root is the last one. a value is `op srcs key=value` (only right after the `=`),
   `(op srcs key=value)`, `[values]` for a STACK, `{assignments}` for the last of a scoped block, a %name, or a literal.
@@ -188,7 +192,7 @@ def parse_uir(text:str) -> UOp:
       if k[:-1] in kv: raise ValueError(f"{name} has {k} twice")
       kv[k[:-1]] = attr(names, k[:-1])
     if close is not None and pop(repr(close)) != close: raise ValueError(f"expected {close!r} to end {name}")
-    return _build(name, tuple(srcs), kv)
+    return _build(name, tuple(srcs), kv, blobs)
   def value(names:dict[str, UOp|None], bare=False) -> UOp:
     t = pop("a value")
     if t == "{": return scope(dict(names), "}")

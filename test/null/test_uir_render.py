@@ -102,6 +102,10 @@ class TestSSARender(unittest.TestCase):
     prg = to_program(self._kernel((Tensor.empty(16, device="NULL") + 1).sum()), Device["NULL"].renderer)
     self.assertIs(prg.op, Ops.PROGRAM)
     assert_roundtrip(self, prg)
+    self.assertEqual(parse_uir(render_uir(prg, color=False, blobs=(b:=bytearray())), blobs=b), prg)
+    empty = UOp(Ops.BINARY, arg=b"")
+    self.assertEqual(parse_uir(render_uir(empty, color=False, blobs=(b:=bytearray())), blobs=None), empty)
+    self.assertEqual(len(b), 0)
 
   def test_args(self):
     # an inline root, an all-default arg isn't None, a symbolic Estimates

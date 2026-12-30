@@ -3,6 +3,7 @@ import numpy as np
 from test.helpers import needs_devices
 from tinygrad import Tensor, TinyJit, Variable, Device
 from tinygrad.engine.jit import JitError, jit_save, jit_load
+from tinygrad.uop.ops import Ops
 from tinygrad.nn.state import safe_save, safe_load, safe_load_metadata
 
 class TestJitSave(unittest.TestCase):
@@ -21,9 +22,10 @@ class TestJitSave(unittest.TestCase):
     v = Variable("v", 1, 1024)
     f = self._capture(lambda x, n: {"a": [x[:n]*2, None], "b": (x+n, x)}, self.x, v.bind(3))
     jit_save(f, self.fn, metadata={"name": "test"})
-    ret, metadata = jit_load(self.fn)(self.x, v.bind(5)), safe_load_metadata(self.fn)[2]["__metadata__"]
-    self.assertEqual((metadata["name"], ret["a"][0][:5].tolist(), ret["a"][1], ret["b"][0][0].item()), ("test", [2]*5, None, 6))
+    ret, hdr = jit_load(self.fn)(self.x, v.bind(5)), safe_load_metadata(self.fn)[2]
+    self.assertEqual((hdr["__metadata__"]["name"], ret["a"][0][:5].tolist(), ret["a"][1], ret["b"][0][0].item()), ("test", [2]*5, None, 6))
     self.assertEqual(ret["b"][1].tolist(), self.x.tolist())
+    self.assertIn("blobs", hdr)
 
   def test_state(self):
     state = Tensor.zeros(1024).contiguous().realize()
@@ -61,6 +63,26 @@ class TestJitSave(unittest.TestCase):
       for refs in (None, [w]):
         jit_save(jit, self.fn, refs=refs)
         np.testing.assert_equal(jit_load(self.fn, refs=refs)(x).numpy(), np.arange(1024).reshape(32, 32)+1)
+    # interleaved single-device buffers around a larger multi-device buffer stay grouped tightly (no multi-device bytes pinned on devices[0])
+    s1 = Tensor(np.arange(256, dtype=np.int32), device=devices[0]).realize()
+    s2 = Tensor(np.arange(256, 512, dtype=np.int32), device=devices[1]).realize()
+    s3 = Tensor(np.arange(512, 768, dtype=np.int32), device=devices[0]).realize()
+    jm = self._capture(lambda x: (s1.to(devices[1]) + s2 + (x+w).to(devices[1]).flatten()[:256] + s3.to(devices[1])).contiguous(), x)
+    jit_save(jm, self.fn)
+    loaded = jit_load(self.fn)
+    np.testing.assert_equal(loaded(x).numpy(), (s1.to(devices[1]) + s2 + (x+w).to(devices[1]).flatten()[:256] + s3.to(devices[1])).numpy())
+    d0_bases = {u.buffer.base for u in loaded.captured.toposort() if u.op is Ops.BUFFER and u.device == devices[0] and u.buffer.base is not None}
+    self.assertTrue(d0_bases and all(b.nbytes == s1.nbytes() + s3.nbytes() for b in d0_bases))
+
+  def test_runner_warmup_single_pass(self):
+    from tinygrad.llm.runner import LLMRunner
+    r = LLMRunner({1: TinyJit(lambda t, temp, p: t.reshape(-1) + 0)}, {}, max_context=8)
+    r.warmup()
+    self.assertEqual(r.jits[1].cnt, 2)
+    jit_save(r.jits[1], self.fn)
+    loaded = LLMRunner({1: jit_load(self.fn)}, {}, max_context=8)
+    loaded.warmup()
+    self.assertEqual(loaded.jits[1].cnt, 3)
 
 if __name__ == '__main__':
   unittest.main()
