@@ -16,7 +16,7 @@ def _sample(logits:Tensor, temperature:Tensor, keepdim:bool=False) -> Tensor:
   return _argmax((temperature > 0).where(_gumbel(logits), logits), keepdim=keepdim)
 
 def _verify_draft(logits:Tensor, draft_probs:Tensor, tokens:Tensor, temperature:Tensor) -> Tensor:
-  target_probs, draft_tokens, greedy = (logits:=logits.contiguous()).softmax(-1), tokens[:, 1:], temperature <= 0
+  target_probs, draft_tokens, greedy = (logits:=logits.contiguous()).softmax(-1), tokens[:, 1:], temperature.eq(0)
   target_p, draft_p = (probs.gather(-1, draft_tokens.unsqueeze(-1)).squeeze(-1) for probs in (target_probs[:, :-1], draft_probs))
   residual = ((target_probs - draft_probs.pad((None, (0, 1), None))).relu() + target_probs * 1e-20).log()
   sampled = _argmax(greedy.where(logits, _gumbel(residual)))
