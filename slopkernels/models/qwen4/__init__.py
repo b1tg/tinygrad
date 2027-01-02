@@ -11,7 +11,7 @@ from tinygrad.uop.ops import Ops
 from slopkernels.models import kernels as K
 from slopkernels.models.helpers import embed, make_lin, packed_weights, prefill_sizes, sample
 from slopkernels.models.qwen4 import kernels as QK
-from slopkernels.specs.ops import finalize_logits, rmsnorm, rope_freqs
+from slopkernels.specs.ops import rmsnorm, rope_freqs
 from slopkernels.specs.qwen4 import Qwen4Config, ple_hash_ids
 
 def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_sizes:tuple[int, ...]|None=None,
@@ -21,15 +21,12 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   ndev, sharded = (len(dev), True) if isinstance(dev, tuple) else (1, False)
   mtp_i = c.n_blk
   if "dflash.block_count" in kv: raise NotImplementedError("qwen4 does not support external dflash draft")
-  if n_draft > 0 and (kv.get("qwen4exp.nextn_predict_layers", 0) <= 0 or f"blk.{mtp_i}.nextn.eh_proj.weight" not in weights):
+  if n_draft > 0 and f"blk.{mtp_i}.nextn.eh_proj.weight" not in weights:
     raise ValueError("qwen4 GGUF has no embedded MTP layer")
   has_mtp = n_draft > 0 and not sharded and c.max_context > n_draft + 2
-  toks_kv = kv.get("tokenizer.ggml.tokens", ())
-  stop_ids = tuple(sorted({int(x) for x in (kv.get("tokenizer.ggml.eos_token_id"), kv.get("tokenizer.ggml.eot_token_id"),
-                                            kv.get("tokenizer.ggml.eom_token_id"),
-                                            toks_kv.index("<|im_end|>") if "<|im_end|>" in toks_kv else None) if x is not None}))
-  keep_blk = c.n_blk + (1 if has_mtp else 0)
-  weights = {k: v for k, v in weights.items() if not k.startswith("nextn.") and (not k.startswith("blk.") or int(k.split(".")[1]) < keep_blk)}
+  stop_ids = sorted({int(kv[k]) for k in ("tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id") if k in kv})
+  weights = {k: v for k, v in weights.items()
+             if not k.startswith("nextn.") and (not k.startswith("blk.") or int(k.split(".")[1]) < c.n_blk + has_mtp)}
   attn_i = next((i for i in range(c.n_blk) if not c.ssm_layers[i]), None)
   # may exceed c.n_kv_heads when from_gguf repeats K/V weights for shard > n_kv_heads
   n_kv = int(weights[f"blk.{attn_i}.attn_k.weight"].shape[0]) // c.head_dim if attn_i is not None else c.n_kv_heads
@@ -44,7 +41,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   cs_list, flen, max_phys = prefill_sizes(c.max_context, chunk_sizes if chunk_sizes is not None else default_cs)
   max_cs = max(cs_list, default=1)
   N_kg = round_up(c.max_context, kp_i)
-  N_pools, f_len = N_kg // kp_i, max(flen, N_kg, c.max_context + (n_draft + 1 if has_mtp else 0))
+  N_pools, f_len = N_kg // kp_i, max(flen, N_kg)
 
   packed = packed_weights(weights)
   moe_packed = {k: fp for k, w in weights.items() if w.ndim == 3 and (fp := find_packed(w, int(w.shape[-1]))) is not None}
@@ -78,9 +75,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   ple_states = {i: Tensor.zeros(1, ple_hist, C_hc * D, device=dev) for i in ple_tables}
   frq_t = rope_freqs(c.rope_dim, f_len, c.rope_theta, dev)
   # PLE row buffers must be the last len(ple_layers) entries of caches to match cli.py --export / --jit reload
-  mtp_caches = [t for t in (last_x, draft_probs_buf) if t is not None]
   caches: list[Tensor] = [*kvs.values(), *conv_states.values(), *rec_states.values(), *kgs.values(), *kps.values(), *ple_states.values(),
-                          *mtp_caches, *(pt.rows for pt in ple_tables.values())]
+                          *([unwrap(last_x), unwrap(draft_probs_buf)] if has_mtp else ()), *(pt.rows for pt in ple_tables.values())]
   Tensor.realize(*caches, *luts.values(), frq_t)
 
   def _alloc(shape:tuple[int, ...], dt=dtypes.float32, ax:int|None=None) -> UOp:
@@ -133,7 +129,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
 
   def _full_attn(i:int, h:Tensor, start_pos:int|UOp, T:int|UOp, T_pad:int, h_dt:DType,
                  st:tuple[Tensor, Tensor|None, Tensor|None]|None=None, pos_off:int=0,
-                 grid_pad:int=0, verify:bool=False) -> tuple[Tensor, tuple[Tensor, Tensor|None, Tensor|None]]:
+                 verify:bool=False) -> tuple[Tensor, tuple[Tensor, Tensor|None, Tensor|None]]:
     p = f"blk.{i}."
     kv_b, kg_b, kp_b = (kvs[i], kgs.get(i), kps.get(i)) if st is None else st
     qg = _lin(p+"attn_q.weight", h, T)
@@ -145,6 +141,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     q_f16, assigned_kv = ops.run_uop(k_qk, (_alloc((1, h_loc, T_pad, c.head_dim), dtypes.half, ax=1), kv_b),
                                      qg, k, v, w_q, w_k, frq_t, start_pos, T)
     kg_up, kp_up = kg_b, kp_b
+    sel_args: tuple[Tensor, ...] = ()
     if use_idx:
       iq_in, ik_in = _lin(p+"indexer.q_proj.weight", h, T), _lin(p+"indexer.k_proj.weight", h, T)
       w_iq, w_ik = weights[p+"indexer.q_norm.weight"], weights[p+"indexer.k_norm.weight"]
@@ -155,33 +152,25 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       k_pk = QK.qsa_pool_k(c.indexer_head_dim, kp_i, c.rope_dim, T_pad, N_pools, N_kg, f_len, eps=c.norm_eps, wk_dt=w_ik.dtype, pos_off=pos_off)
       (kp_up,) = ops.run_uop(k_pk, (unwrap(kp_b),), kg_up, w_ik, frq_t, start_pos, T)
       k_sc = (QK.qsa_scores_wmma(T_pad, c.indexer_n_heads, c.indexer_head_dim, N_pools, kp_i, K_pools) if (arch == 11 and T_pad >= 16) else
-              QK.qsa_scores(T_pad, c.indexer_n_heads, c.indexer_head_dim, N_pools, kp_i, K_pools, pos_off, grid_pad))
+              QK.qsa_scores(T_pad, c.indexer_n_heads, c.indexer_head_dim, N_pools, kp_i, K_pools, pos_off))
       (sc,) = ops.run_uop(k_sc, (_alloc((T_pad, N_pools)),), iq, kp_up, start_pos, T)
       (sel_p,) = ops.run_uop(QK.qsa_indexer_topk(T_pad, N_pools, kp_i, K_pools, pos_off=pos_off),
                              (_alloc((1, T_pad, K_pools), dtypes.int32),), sc, start_pos, T)
-      C_qsa = 48 if (T_pad == 1 and kv_loc <= 2 and max_phys >= 2048) else (16 if T_pad <= 8 else 1)
+      sel_args = (sel_p,)
+    if use_idx or pos_off or verify:
       G_qsa = h_loc // kv_loc
+      C_qsa = (48 if (T_pad == 1 and kv_loc <= 2 and max_phys >= 2048) else (16 if T_pad <= 8 else 1)) if use_idx else (16 if T_pad == 1 else 1)
       if C_qsa > 1:
-        k_fp = QK.qsa_flash_partial(kv_loc, G_qsa, c.head_dim, T_pad, max_phys, kp_i, K_pools, N_pools, C_qsa, True, pos_off=pos_off)
+        k_fp = QK.qsa_flash_partial(kv_loc, G_qsa, c.head_dim, T_pad, max_phys, kp_i, K_pools, N_pools, C_qsa, True, pos_off=pos_off, sparse=use_idx)
         part, stats = ops.run_uop(k_fp, (_alloc((1, h_loc, T_pad * C_qsa, c.head_dim), dtypes.half, ax=1),
-                                         _alloc((1, h_loc, T_pad * C_qsa, 2), ax=1)), q_f16, assigned_kv, sel_p, start_pos, T)
+                                         _alloc((1, h_loc, T_pad * C_qsa, 2), ax=1)), q_f16, assigned_kv, *sel_args, start_pos, T)
         (attn,) = ops.run_uop(QK.qsa_flash_combine(h_loc, c.head_dim, C_qsa, T_pad),
                               (_alloc((1, h_loc, T_pad, c.head_dim), ax=1),), part, stats)
       else:
         k_sp = (QK.qsa_flash_wmma(kv_loc, G_qsa, c.head_dim, T_pad, max_phys, kp_i, K_pools, N_pools)
-                if (arch == 11 and T_pad >= 16 and 2 <= G_qsa <= 16 and c.head_dim >= 128 and c.head_dim % 128 == 0) else
-                QK.qsa_flash_partial(kv_loc, G_qsa, c.head_dim, T_pad, max_phys, kp_i, K_pools, N_pools, 1, False, pos_off=pos_off))
-        (attn,) = ops.run_uop(k_sp, (_alloc((1, h_loc, T_pad, c.head_dim), ax=1),), q_f16, assigned_kv, sel_p, start_pos, T)
-    elif pos_off or verify:
-      C_qsa, G_qsa = (16 if T_pad == 1 else 1), h_loc // kv_loc
-      if C_qsa > 1:
-        k_fp = QK.qsa_flash_partial(kv_loc, G_qsa, c.head_dim, 1, max_phys, kp_i, 1, 1, C_qsa, True, pos_off=pos_off, sparse=False)
-        part, stats = ops.run_uop(k_fp, (_alloc((1, h_loc, C_qsa, c.head_dim), dtypes.half, ax=1),
-                                         _alloc((1, h_loc, C_qsa, 2), ax=1)), q_f16, assigned_kv, start_pos, T)
-        (attn,) = ops.run_uop(QK.qsa_flash_combine(h_loc, c.head_dim, C_qsa), (_alloc((1, h_loc, 1, c.head_dim), ax=1),), part, stats)
-      else:
-        (attn,) = ops.run_uop(QK.qsa_flash_partial(kv_loc, G_qsa, c.head_dim, T_pad, max_phys, kp_i, 1, 1, 1, False, pos_off=pos_off, sparse=False),
-                              (_alloc((1, h_loc, T_pad, c.head_dim), ax=1),), q_f16, assigned_kv, start_pos, T)
+                if (use_idx and arch == 11 and T_pad >= 16 and 2 <= G_qsa <= 16 and c.head_dim >= 128 and c.head_dim % 128 == 0) else
+                QK.qsa_flash_partial(kv_loc, G_qsa, c.head_dim, T_pad, max_phys, kp_i, K_pools, N_pools, 1, False, pos_off=pos_off, sparse=use_idx))
+        (attn,) = ops.run_uop(k_sp, (_alloc((1, h_loc, T_pad, c.head_dim), ax=1),), q_f16, assigned_kv, *sel_args, start_pos, T)
     else:
       attn = unwrap(ops.flash_attn(q_f16, assigned_kv.transpose(0, 1), (start_pos,), sw=0, causal=True, ring=0, q_len=T))
     k_ag = K.attn_gate(h_loc, c.head_dim, T_pad, attn_dt=attn.dtype, gate_dt=qg.dtype, out_dt=h_dt, interleaved_qg=True)
@@ -224,25 +213,25 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     x_o, xn_o = ops.run_uop(k_mr, (_alloc((1, T_pad, C_hc, D)), _alloc((1, T_pad, C_hc * D), xn_next_dt)), *mr_in)
     return x_o, xn_o
 
-  def _mtp_eh(e:Tensor, h:Tensor, T:int|UOp, T_pad:int, h_dt:DType) -> Tensor:
+  def _mtp_attn_in(e:Tensor, h:Tensor, T:int|UOp, T_pad:int, h_dt:DType) -> tuple[Tensor, Tensor, Tensor]:
     mp = f"blk.{mtp_i}."
     we, wh = weights[mp+"nextn.enorm.weight"], weights[mp+"nextn.hnorm.weight"]
     k_eh = QK.mtp_eh_norm_cat(C_hc, D, T_pad, eps=c.norm_eps, e_dt=e.dtype, h_dt=h.dtype, we_dt=we.dtype, wh_dt=wh.dtype, out_dt=h_dt)
     (eh_cat,) = ops.run_uop(k_eh, (_alloc((1, T_pad * C_hc, 2 * D), h_dt),), e, h, we, wh, T)
-    return _lin(mp+"nextn.eh_proj.weight", eh_cat, T_pad * C_hc).reshape(1, T_pad, C_hc, D)
-
-  def _mtp_kv_cache(e:Tensor, h_prev:Tensor, start_pos:int|UOp, T:int|UOp, T_pad:int, h_dt:DType, pos_off:int=0) -> list[Tensor]:
-    mp = f"blk.{mtp_i}."
-    x_m = _mtp_eh(e, h_prev, T, T_pad, h_dt)
+    x_m = _lin(mp+"nextn.eh_proj.weight", eh_cat, T_pad * C_hc).reshape(1, T_pad, C_hc, D)
     w_an = weights[mp+"hc_attn_norm.weight"]
     (xn_m,) = ops.run_uop(QK.hc_res_norm(C_hc, D, T_pad, mode=0, eps=c.norm_eps, x_dt=x_m.dtype, w_dt=w_an.dtype, xn_dt=h_dt),
                           (_alloc((1, T_pad, C_hc * D), h_dt),), x_m, w_an, T)
-    h_m, _ = _hc_mix(xn_m, mp+"hc_attn_down_inject.weight", mp+"hc_attn_up.weight", T, T_pad, h_dt)
+    return x_m, *_hc_mix(xn_m, mp+"hc_attn_down_inject.weight", mp+"hc_attn_up.weight", T, T_pad, h_dt)
+
+  def _mtp_kv_cache(e:Tensor, h_prev:Tensor, start_pos:int|UOp, T:int|UOp, T_pad:int, h_dt:DType, pos_off:int=0) -> list[Tensor]:
+    mp = f"blk.{mtp_i}."
+    _, h_m, _ = _mtp_attn_in(e, h_prev, T, T_pad, h_dt)
     if T_pad == 1 and (kv := _dual_dec(mp+"attn_k.weight", mp+"attn_v.weight", h_m, kv_loc * c.head_dim, False)) is not None: k, v = kv
     else: k, v = _lin(mp+"attn_k.weight", h_m, T), _lin(mp+"attn_v.weight", h_m, T)
     w_k = weights[mp+"attn_k_norm.weight"]
-    k_kv = QK.kv_norm_rope_store(kv_loc, c.head_dim, c.rope_dim, T_pad, max_phys, f_len, eps=c.norm_eps,
-                                 k_dt=k.dtype, v_dt=v.dtype, wk_dt=w_k.dtype, pos_off=pos_off)
+    k_kv = QK.qk_norm_rope_kv(0, kv_loc, c.head_dim, c.rope_dim, T_pad, max_phys, f_len, eps=c.norm_eps,
+                              k_dt=k.dtype, v_dt=v.dtype, wk_dt=w_k.dtype, pos_off=pos_off)
     (kv_up,) = ops.run_uop(k_kv, (kvs[mtp_i],), k, v, w_k, frq_t, start_pos, T)
     deps: list[Tensor] = [kv_up]
     if use_idx:
@@ -254,8 +243,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       deps.append(kp_up)
     return deps
 
-  def _forward_main(t_in:Tensor, start_pos:int|UOp, T:int|UOp, T_pad:int, verify:bool=False):
-    h_dt = dtypes.half if T_pad >= 16 and T_pad % 16 == 0 else dtypes.float32
+  def _forward_main(t_in:Tensor, start_pos:int|UOp, T:int|UOp, T_pad:int, h_dt:DType, verify:bool=False):
     x0 = _embd(t_in, T, T_pad)
     w_a0 = weights["blk.0.hc_attn_norm.weight"]
     k_init = QK.hc_res_norm(C_hc, D, T_pad, mode=2, eps=c.norm_eps, x_dt=x0.dtype, w_dt=w_a0.dtype, xn_dt=h_dt)
@@ -277,12 +265,9 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         pcw = weights[p+"ple_conv1d.weight"]
         pconv = functools.reduce(lambda a, b: a + b,
                                  (pwin[:, j * ple_dil:j * ple_dil + T_pad] * pcw[..., j] for j in range(c.ple_conv_kernel))).silu()
-        if verify:
-          ple_saved.append((i, pwin))
-          x = (x + gated + pconv.reshape(x.shape)).contiguous()
-        else:
-          p_store = ps_t.uop.store(pwin[:, T:T + ple_hist].uop)
-          x = Tensor((x + gated + pconv.reshape(x.shape)).contiguous().uop.after(p_store))
+        x = (x + gated + pconv.reshape(x.shape)).contiguous()
+        if verify: ple_saved.append((i, pwin))
+        else: x = Tensor(x.uop.after(ps_t.uop.store(pwin[:, T:T + ple_hist].uop)))
         w_an = weights[p+"hc_attn_norm.weight"]
         k_n0 = QK.hc_res_norm(C_hc, D, T_pad, mode=0, eps=c.norm_eps, x_dt=x.dtype, w_dt=w_an.dtype, xn_dt=h_dt)
         (xn,) = ops.run_uop(k_n0, (_alloc((1, T_pad, C_hc * D), h_dt),), x, w_an, T)
@@ -297,19 +282,15 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         cw_s = weights[p+"ssm_conv1d.weight"].flatten(1)
         k_cqk = QK.gdn_conv_qknorm(c.n_k_heads, c.n_v_heads, c.head_k_dim, c.conv_kernel, T_pad,
                                    qkv_dt=qkvg.dtype, w_dt=cw_s.dtype, qkv_stride=int(qkvg.shape[-1]), update_state=not verify)
+        cqk_outs = (_alloc((1, c.n_k_heads, T_pad, c.head_k_dim)), _alloc((1, c.n_k_heads, T_pad, c.head_k_dim)),
+                    _alloc((1, c.n_v_heads, T_pad, c.head_v_dim)))
+        q, k, v = ops.run_uop(k_cqk, cqk_outs if verify else (*cqk_outs, conv_states[i]),
+                              *((conv_states[i],) if verify else ()), qkvg, cw_s, start_pos, T)[:3]
         if verify:
-          q, k, v = ops.run_uop(k_cqk, (_alloc((1, c.n_k_heads, T_pad, c.head_k_dim)),
-                                        _alloc((1, c.n_k_heads, T_pad, c.head_k_dim)),
-                                        _alloc((1, c.n_v_heads, T_pad, c.head_v_dim))),
-                                conv_states[i], qkvg, cw_s, start_pos, T)
-          (core,) = ops.run_uop(QK.gdn_verify(c.n_k_heads, c.n_v_heads, c.head_k_dim, c.head_v_dim, T_pad),
+          (core,) = ops.run_uop(QK.gdn_spec(c.n_k_heads, c.n_v_heads, c.head_k_dim, c.head_v_dim, T_pad, commit=False),
                                 (_alloc((1, c.n_v_heads, T_pad, c.head_v_dim)),), q, k, v, beta, alpha, rec_states[i])
           gdn_saved.append((i, qkvg, k, v, beta, alpha))
         else:
-          q, k, v, _ = ops.run_uop(k_cqk, (_alloc((1, c.n_k_heads, T_pad, c.head_k_dim)),
-                                           _alloc((1, c.n_k_heads, T_pad, c.head_k_dim)),
-                                           _alloc((1, c.n_v_heads, T_pad, c.head_v_dim)), conv_states[i]),
-                                   qkvg, cw_s, start_pos, T)
           core = unwrap(ops.gated_delta(q, k, v, beta, alpha, rec_states[i], start_pos, T))
         w_sn = weights[p+"ssm_norm.weight"]
         k_ng = QK.gdn_norm_gate(c.n_v_heads, c.head_v_dim, T_pad, eps=c.norm_eps, gate_dt=qkvg.dtype, w_dt=w_sn.dtype,
@@ -329,39 +310,36 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       if x_o is not None: x = x_o
     return x0, x, xn, gdn_saved, ple_saved
 
+  def _tdiv(t:Tensor) -> Tensor: return (t > 0).where(t.maximum(1e-12), 1.0)
+
   def _step(tokens:Tensor, temperature:Tensor, start_pos:int|UOp) -> Tensor:
     T, T_pad = tokens.shape[1], int(tokens.max_shape[1])
+    h_dt = dtypes.half if T_pad >= 16 and T_pad % 16 == 0 else dtypes.float32
     t_in = (tokens.pad_to((1, T_pad)) if isinstance(T, UOp) else tokens).to(dev)
-    x0, x, xn, _, _ = _forward_main(t_in, start_pos, T, T_pad, verify=False)
+    x0, x, xn, _, _ = _forward_main(t_in, start_pos, T, T_pad, h_dt, verify=False)
     xn_last = xn[:, T - 1:T].contiguous() if has_mtp and T_pad > 1 else xn
     h_out, _ = _hc_mix(xn_last, "output_hc_down.weight", "output_hc_up.weight", 1, 1, dtypes.float32)
     lg = _lin("output.weight", h_out)[:, 0].float()
     if isinstance(dev, tuple): lg = lg.to(dev[0])
     out = sample(lg, temperature, c.vocab_size).to(tokens.device)
     if has_mtp:
-      h_dt = dtypes.half if T_pad >= 16 and T_pad % 16 == 0 else dtypes.float32
       h0 = Tensor(start_pos).eq(0).where(0, unwrap(last_x))
       h_prev = h0 if T_pad == 1 else h0.cat(x[:, :-1], dim=1)
       kv_deps = _mtp_kv_cache(x0, h_prev, start_pos, T, T_pad, h_dt)
-      x_last = x.contiguous() if T_pad == 1 else x[:, T - 1:T].contiguous()
-      lx_upd = Tensor(unwrap(last_x).uop.after(unwrap(last_x).uop.store(x_last.uop.after(*(t.uop for t in kv_deps)))))
+      x_last = x if T_pad == 1 else x[:, T - 1:T].contiguous()
+      lx_upd = unwrap(last_x).assign(Tensor(x_last.uop.after(*(t.uop for t in kv_deps))))
       Tensor.realize(out, lx_upd)
     return out
 
   def _draft_step(anchor_id:UOp, anchor_pos:UOp, temperature:Tensor) -> Tensor:
-    mp, temp = f"blk.{mtp_i}.", temperature.to(dev).float().reshape(1)
-    t_div = (temp > 0).where(temp.maximum(1e-12), 1.0)
+    mp, temp = f"blk.{mtp_i}.", temperature.to(dev).float()
+    t_div = _tdiv(temp)
     tok_cur = Tensor(anchor_id, dtype=dtypes.int32, device=dev).reshape(1, 1)
     h_cur, mtp_st = unwrap(last_x), (kvs[mtp_i], kgs.get(mtp_i), kps.get(mtp_i))
     drafts, dps = [tok_cur], []
     for k_i in range(n_draft):
-      e_k = _embd(tok_cur, 1, 1)
-      x_m = _mtp_eh(e_k, h_cur, 1, 1, dtypes.float32)
-      w_an = weights[mp+"hc_attn_norm.weight"]
-      (xn_m,) = ops.run_uop(QK.hc_res_norm(C_hc, D, 1, mode=0, eps=c.norm_eps, x_dt=x_m.dtype, w_dt=w_an.dtype, xn_dt=dtypes.float32),
-                            (_alloc((1, 1, C_hc * D)),), x_m, w_an, 1)
-      h_a, di_a = _hc_mix(xn_m, mp+"hc_attn_down_inject.weight", mp+"hc_attn_up.weight", 1, 1, dtypes.float32)
-      sub, mtp_st = _full_attn(mtp_i, h_a, anchor_pos, 1, 1, dtypes.float32, mtp_st, pos_off=k_i, grid_pad=n_draft - 1)
+      x_m, h_a, di_a = _mtp_attn_in(_embd(tok_cur, 1, 1), h_cur, 1, 1, dtypes.float32)
+      sub, mtp_st = _full_attn(mtp_i, h_a, anchor_pos, 1, 1, dtypes.float32, mtp_st, pos_off=k_i)
       w_fn = weights[mp+"hc_ffn_norm.weight"]
       k_rf = QK.hc_res_norm(C_hc, D, 1, R_hc, int(di_a.shape[-1]), mode=1, eps=c.norm_eps,
                             x_dt=x_m.dtype, sub_dt=sub.dtype, di_dt=di_a.dtype, w_dt=w_fn.dtype, xn_dt=dtypes.float32)
@@ -374,19 +352,18 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       dps.append((lg[:, :c.vocab_size] / t_div).softmax(-1))
       tok_cur = sample(lg, temp, c.vocab_size)
       drafts.append(tok_cur)
-    draft_toks = Tensor.cat(*drafts, dim=1).cast(dtypes.int32).to("CPU")
-    dp_upd = unwrap(draft_probs_buf).assign(Tensor.stack(*dps, dim=1).contiguous())
+    draft_toks = Tensor.cat(*drafts, dim=1).to("CPU")
+    dp_upd = unwrap(draft_probs_buf).assign(Tensor.stack(*dps, dim=1))
     Tensor.realize(draft_toks, dp_upd)
     return draft_toks
 
   def _spec_verify(draft_toks:Tensor, anchor_pos:UOp, temperature:Tensor) -> Tensor:
     T_v, temp = 1 + n_draft, temperature.to(dev).float()
-    t_div = (temp > 0).where(temp.maximum(1e-12), 1.0)
-    t_in = draft_toks.to(dev).contiguous()
-    x0, x, xn, gdn_saved, ple_saved = _forward_main(t_in, anchor_pos, T_v, T_v, verify=True)
+    t_in = draft_toks.to(dev)
+    x0, x, xn, gdn_saved, ple_saved = _forward_main(t_in, anchor_pos, T_v, T_v, dtypes.float32, verify=True)
     h_out, _ = _hc_mix(xn, "output_hc_down.weight", "output_hc_up.weight", T_v, T_v, dtypes.float32)
-    lg = (finalize_logits(_lin("output.weight", h_out).float(), c.vocab_size)[:, :, :c.vocab_size] / t_div).contiguous()
-    res = _verify_draft(lg, unwrap(draft_probs_buf), t_in, temp).cast(dtypes.int32)
+    lg = _lin("output.weight", h_out)[:, :, :c.vocab_size].float() / _tdiv(temp)
+    res = _verify_draft(lg, unwrap(draft_probs_buf), t_in, temp)
     if stop_ids:
       is_stop = functools.reduce(lambda a, b: a | b, (res[:, :n_draft].eq(s) for s in stop_ids))
       n_cut = is_stop.where(Tensor.arange(n_draft, dtype=dtypes.int32).to(dev).reshape(1, n_draft), n_draft).min(1, keepdim=True)
@@ -398,15 +375,13 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       k_cc = QK.gdn_conv_commit(c.n_k_heads, c.n_v_heads, c.head_k_dim, c.conv_kernel, T_v,
                                 qkv_dt=qkvg.dtype, qkv_stride=int(qkvg.shape[-1]))
       (cs_u,) = ops.run_uop(k_cc, (conv_states[i],), qkvg, res)
-      (rs_u,) = ops.run_uop(QK.gdn_commit(c.n_k_heads, c.n_v_heads, c.head_k_dim, c.head_v_dim, T_v),
+      (rs_u,) = ops.run_uop(QK.gdn_spec(c.n_k_heads, c.n_v_heads, c.head_k_dim, c.head_v_dim, T_v, commit=True),
                             (rec_states[i],), k, v, beta, alpha, res)
       commits.extend((cs_u, rs_u))
-    n_acc = (res[0, T_v] + 1).clamp(1, T_v)
-    for i, pwin in ple_saved:
-      p_idx = (n_acc + Tensor.arange(ple_hist, dtype=dtypes.int32).to(dev)).reshape(1, ple_hist, 1).expand(1, ple_hist, C_hc * D)
-      commits.append(ple_states[i].assign(pwin.gather(1, p_idx).contiguous()))
-    n_sel = res[0, T_v].clamp(0, n_draft).reshape(1, 1, 1, 1).expand(1, 1, C_hc, D)
-    commits.append(unwrap(last_x).assign(x.gather(1, n_sel).contiguous()))
+    if ple_saved:
+      p_idx = (res[0, T_v] + 1 + Tensor.arange(ple_hist, dtype=dtypes.int32).to(dev)).reshape(1, ple_hist, 1).expand(1, ple_hist, C_hc * D)
+      commits.extend(ple_states[i].assign(pwin.gather(1, p_idx)) for i, pwin in ple_saved)
+    commits.append(unwrap(last_x).assign(x.gather(1, res[0, T_v].reshape(1, 1, 1, 1).expand(1, 1, C_hc, D))))
     commits.extend(_mtp_kv_cache(x0[:, 1:].contiguous(), x[:, :-1].contiguous(), anchor_pos, n_draft, n_draft, dtypes.float32, pos_off=1))
     out = res.to("CPU")
     Tensor.realize(out, *commits)

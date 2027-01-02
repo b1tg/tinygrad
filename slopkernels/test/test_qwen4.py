@@ -1,5 +1,5 @@
 from __future__ import annotations
-import ast, functools, pathlib, tempfile, unittest
+import ast, functools, itertools, pathlib, tempfile, unittest
 from typing import Callable
 from unittest.mock import patch
 import numpy as np
@@ -42,7 +42,7 @@ def _make_qwen4_entries(rng:np.random.Generator, ctx:int=96, top_k:int=16, use_p
   ple_mults, ple_vs, ple_hd, ple_k = [17, 31, 53], [19, 23, 29, 31], 16, 4
 
   kv: dict = {
-    "general.architecture": "qwen4exp", "qwen4exp.block_count": n_blk + (1 if use_mtp else 0), "qwen4exp.embedding_length": D,
+    "general.architecture": "qwen4exp", "qwen4exp.block_count": n_blk + use_mtp, "qwen4exp.embedding_length": D,
     "qwen4exp.expert_feed_forward_length": H_e, "qwen4exp.expert_shared_feed_forward_length": H_sh,
     "qwen4exp.expert_count": E, "qwen4exp.expert_used_count": K_e,
     "qwen4exp.attention.head_count": H, "qwen4exp.attention.head_count_kv": H_kv, "qwen4exp.attention.key_length": D_h,
@@ -94,7 +94,7 @@ def _make_qwen4_entries(rng:np.random.Generator, ctx:int=96, top_k:int=16, use_p
     ple_ref = Tensor(ple_arr, device="CPU").realize()
     entries["per_layer_token_embd.weight"] = (Tensor(ple_arr.view(np.uint8).reshape(-1), device="CPU").realize(), (n_rows, ple_hd), 0)
 
-  for i in range(n_blk + (1 if use_mtp else 0)):
+  for i in range(n_blk + use_mtp):
     p = f"blk.{i}."
     for k in ("hc_attn_norm", "hc_ffn_norm"): add_f(p + k + ".weight", (C_hc * D,))
     for k in ("hc_attn_down_inject", "hc_ffn_down_inject"): add_q(p + k + ".weight", (R_hc + C_hc, C_hc * D))
@@ -137,6 +137,25 @@ def _make_qwen4_entries(rng:np.random.Generator, ctx:int=96, top_k:int=16, use_p
       add_f(p + "indexer.k_proj.weight", (I_d, D), 0.0, 0.2, bf16=True)
       for k in ("indexer.q_norm", "indexer.k_norm"): add_f(p + k + ".weight", (I_d,))
   return kv, entries, w_ref, ple_ref
+
+def _jit_roundtrip(model:LLMRunner, kv:dict, entries:dict, vocab_size:int, td:str) -> LLMRunner:
+  fn, caches = pathlib.Path(td) / "qwen4.safetensors", [Tensor(u.storage_base) for u in model.caches]
+  meta = {"llm": str((model.max_context, model.n_draft, [(t.shape, t.dtype.name, t.device) for t in caches]))}
+  jits_in = {str(cs): j for cs, j in model.jits.items()}
+  if model.spec_jit is not None: jits_in["spec"] = model.spec_jit
+  if model.draft_jit is not None: jits_in["draft"] = model.draft_jit
+  jit_save(jits_in, str(fn), meta, refs={"caches": caches})
+  max_ctx, n_draft, shapes = ast.literal_eval(nn.state.safe_load_metadata(fn)[2]["__metadata__"]["llm"])
+  new_caches = [Tensor.zeros(sh, dtype=dt, device=dev) for sh, dt, dev in shapes]
+  jits, ple_entry = jit_load(str(fn), refs={"caches": new_caches}), entries["per_layer_token_embd.weight"]
+  ple = PLEConfig.from_kv(kv, ple_entry[1][1])
+  ple_writes: list[Callable] = []
+  for i, rows in zip(ple.layers, new_caches[-len(ple.layers):]):
+    (table := GGUFPackedTable(ple_entry)).rows = rows
+    ple_writes.append(functools.partial(unwrap(ple.layer(i)).write_rows, table, max_ctx))
+  spec_j, draft_j = jits.pop("spec", None), jits.pop("draft", None)
+  return LLMRunner({int(cs): j for cs, j in jits.items()}, {"jit": Tensor(fn)}, max_ctx, recurrent=True, caches=new_caches,
+                   ple_writes=ple_writes, spec_jit=spec_j, draft_jit=draft_j, n_draft=n_draft, vocab_size=vocab_size)
 
 class TestQwen4TrackA(unittest.TestCase):
   def test_qwen4_spec_smoke(self):
@@ -181,23 +200,8 @@ class TestQwen4TrackA(unittest.TestCase):
       lg_reset = lg_buf.numpy()[0].copy()
       # Native PR #19979 jit_save / jit_load + PLEConfig.write_rows round-trip (exact cli.py --export / --jit flow)
       with tempfile.TemporaryDirectory() as td:
-        fn = pathlib.Path(td) / "qwen4.safetensors"
-        caches = [Tensor(u.storage_base) for u in model.caches]
-        meta = {"llm": str((model.max_context, model.n_draft, [(t.shape, t.dtype.name, t.device) for t in caches]))}
-        jit_save({str(cs): j for cs, j in model.jits.items()}, str(fn), meta, refs={"caches": caches})
-        max_ctx, n_draft, shapes = ast.literal_eval(nn.state.safe_load_metadata(fn)[2]["__metadata__"]["llm"])
-        new_caches = [Tensor.zeros(sh, dtype=dt, device=dev) for sh, dt, dev in shapes]
-        jits = jit_load(str(fn), refs={"caches": new_caches})
-        ple_entry = entries["per_layer_token_embd.weight"]
-        ple = PLEConfig.from_kv(kv, ple_entry[1][1])
-        ple_writes: list[Callable] = []
-        for i, rows in zip(ple.layers, new_caches[-len(ple.layers):]):
-          (table := GGUFPackedTable(ple_entry)).rows = rows
-          ple_writes.append(functools.partial(unwrap(ple.layer(i)).write_rows, table, max_ctx))
-        loaded = LLMRunner({int(cs): j for cs, j in jits.items()}, {"jit": Tensor(fn)}, max_ctx, recurrent=True,
-                           caches=new_caches, ple_writes=ple_writes, n_draft=n_draft, vocab_size=cfg.vocab_size)
-        loaded_gen = loaded.generate(list(prompt), temperature=0.0)
-        loaded_toks = [next(loaded_gen) for _ in range(4)]
+        loaded = _jit_roundtrip(model, kv, entries, cfg.vocab_size, td)
+        loaded_toks = list(itertools.islice(loaded.generate(list(prompt), temperature=0.0), 4))
       self.assertEqual(loaded_toks, [c[1] for c in checks[:4]])
 
     ref_lg = qwen4_spec(Tensor([seq[:-1]], dtype=dtypes.int32, device="CPU"), w_ref, cfg, ple_table=ple_ref)[0, :, :cfg.vocab_size].numpy()
@@ -272,29 +276,21 @@ class TestQwen4TrackA(unittest.TestCase):
     prompt = [int(x) for x in np.random.default_rng(21).integers(0, cfg.vocab_size, size=10)]
     with patch("tinygrad.llm.model.gguf_parse", side_effect=lambda *_: (kv, dict(entries))), Context(SLOP=2):
       base, _ = Transformer.from_gguf("fake.gguf", max_context=32, realize=False)
-      assert isinstance(base, LLMRunner) and base.spec_jit is None and base.draft_jit is None
+      assert isinstance(base, LLMRunner)
+      self.assertIsNone(base.spec_jit)
+      self.assertIsNone(base.draft_jit)
       mtp, _ = Transformer.from_gguf("fake.gguf", max_context=32, draft=True, n_draft=2)
-      assert isinstance(mtp, LLMRunner) and mtp.spec_jit is not None and mtp.draft_jit is not None and mtp.n_draft == 2
+      assert isinstance(mtp, LLMRunner)
+      self.assertIsNotNone(mtp.spec_jit)
+      self.assertIsNotNone(mtp.draft_jit)
+      self.assertEqual(mtp.n_draft, 2)
       mtp.warmup()
-      mtp_toks = [next(g) for g in [mtp.generate(list(prompt), temperature=0.0)] for _ in range(6)]
-      samp = [next(g) for g in [mtp.generate(list(prompt), temperature=0.7)] for _ in range(2)]
+      mtp_toks = list(itertools.islice(mtp.generate(list(prompt), temperature=0.0), 6))
+      samp = list(itertools.islice(mtp.generate(list(prompt), temperature=0.7), 2))
       self.assertTrue(all(0 <= t < cfg.vocab_size for t in samp))
       with tempfile.TemporaryDirectory() as td:
-        fn, caches = pathlib.Path(td) / "qwen4_mtp.safetensors", [Tensor(u.storage_base) for u in mtp.caches]
-        meta = {"llm": str((mtp.max_context, mtp.n_draft, [(t.shape, t.dtype.name, t.device) for t in caches]))}
-        jit_save({**{str(cs): j for cs, j in mtp.jits.items()}, "spec": mtp.spec_jit, "draft": mtp.draft_jit}, str(fn), meta, refs={"caches": caches})
-        max_ctx, n_draft, shapes = ast.literal_eval(nn.state.safe_load_metadata(fn)[2]["__metadata__"]["llm"])
-        new_caches = [Tensor.zeros(sh, dtype=dt, device=dev) for sh, dt, dev in shapes]
-        jits, ple_entry = jit_load(str(fn), refs={"caches": new_caches}), entries["per_layer_token_embd.weight"]
-        ple = PLEConfig.from_kv(kv, ple_entry[1][1])
-        ple_writes: list[Callable] = []
-        for i, rows in zip(ple.layers, new_caches[-len(ple.layers):]):
-          (table := GGUFPackedTable(ple_entry)).rows = rows
-          ple_writes.append(functools.partial(unwrap(ple.layer(i)).write_rows, table, max_ctx))
-        spec_j, draft_j = jits.pop("spec"), jits.pop("draft")
-        loaded = LLMRunner({int(cs): j for cs, j in jits.items()}, {"jit": Tensor(fn)}, max_ctx, recurrent=True, caches=new_caches,
-                           ple_writes=ple_writes, spec_jit=spec_j, draft_jit=draft_j, n_draft=n_draft, vocab_size=cfg.vocab_size)
-        loaded_toks = [next(g) for g in [loaded.generate(list(prompt), temperature=0.0)] for _ in range(6)]
+        loaded = _jit_roundtrip(mtp, kv, entries, cfg.vocab_size, td)
+        loaded_toks = list(itertools.islice(loaded.generate(list(prompt), temperature=0.0), 6))
     ref_lg = qwen4_spec(Tensor([prompt + mtp_toks[:-1]], dtype=dtypes.int32, device="CPU"), w_ref, cfg, ple_ref).numpy()[0]
     self.assertEqual(mtp_toks, [int(ref_lg[len(prompt) - 1 + i].argmax()) for i in range(6)])
     self.assertEqual(loaded_toks, mtp_toks)

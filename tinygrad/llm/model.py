@@ -1313,16 +1313,16 @@ class Transformer(LLMRunner):
       except ImportError as e: raise RuntimeError("SLOP=2 requires the optional slopkernels package (not included in wheels)") from e
     # TODO: remove the need for copy to default device
     kv, entries = gguf if isinstance(gguf, tuple) else gguf_parse(gguf.to(None).realize() if isinstance(gguf, Tensor) else gguf)
-    has_draft = draft is not None and draft is not False
-    if has_draft: assert shard == 1 and n_draft > 0, "draft requires shard=1 and n_draft > 0"
-    if draft is True:
-      if load_model is None: raise NotImplementedError("built-in speculative decoding requires SLOP=2")
-    elif draft is not None and not isinstance(draft, bool):
-      dkv, dentries = draft if isinstance(draft, tuple) else gguf_parse(draft.to(None).realize() if isinstance(draft, Tensor) else draft)
-      assert dkv['general.architecture'] == 'dflash'
-      kv.update({k: v for k, v in dkv.items() if k.startswith('dflash.')})
-      if 'tokenizer.ggml.mask_token_id' in dkv: kv['dflash.mask_token_id'] = dkv['tokenizer.ggml.mask_token_id']
-      entries.update({f"dflash.{k}": v for k, v in dentries.items()})
+    if (has_draft := draft is not None and draft is not False):
+      assert shard == 1 and n_draft > 0, "draft requires shard=1 and n_draft > 0"
+      if draft is True:
+        if load_model is None: raise NotImplementedError("built-in speculative decoding requires SLOP=2")
+      else:
+        dkv, dentries = draft if isinstance(draft, tuple) else gguf_parse(draft.to(None).realize() if isinstance(draft, Tensor) else draft)
+        assert dkv['general.architecture'] == 'dflash'
+        kv.update({k: v for k, v in dkv.items() if k.startswith('dflash.')})
+        if 'tokenizer.ggml.mask_token_id' in dkv: kv['dflash.mask_token_id'] = dkv['tokenizer.ggml.mask_token_id']
+        entries.update({f"dflash.{k}": v for k, v in dentries.items()})
     arch = kv['general.architecture']
     if load_model is not None: check_supported(arch, Device.DEFAULT, draft=has_draft)
     # kimi-k31 is kimi-k3 plus dsa indexers

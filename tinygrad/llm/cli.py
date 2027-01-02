@@ -99,8 +99,7 @@ def main():
     assert not (args.draft and path.is_dir()), "draft model is only supported with GGUF models"
     for i in range(args.shard): Tensor._next_counter(Device.canonicalize(f"{Device.DEFAULT}:{i}"), 0)[0].realize()
     refs: dict[str, Any] = dict(Tensor._device_seeds)
-    draft_file = args.draft if isinstance(args.draft, str) else None
-    ggufs: list[Any] = (files := [path, *([fetch(draft_file)] if draft_file else [])])
+    ggufs: list[Any] = (files := [path, *([fetch(args.draft)] if isinstance(args.draft, str) else [])])
     if args.jit:
       meta = ast.literal_eval(nn.state.safe_load_metadata(args.jit)[2]["__metadata__"]["llm"])
       if len(meta) == 3:
@@ -137,7 +136,7 @@ def main():
     elif path.is_dir(): model, kv = Transformer.from_hf(hf if args.export else path, args.max_context, shard=args.shard,
                                                         max_slots=args.slots, max_batches=args.max_batches)
     else:
-      draft = ggufs[1] if draft_file else args.draft
+      draft = ggufs[1] if len(ggufs) > 1 else args.draft
       model, kv = Transformer.from_gguf(ggufs[0], args.max_context, shard=args.shard, draft=draft, n_draft=args.draft_tokens,
                                         max_slots=args.slots, max_batches=args.max_batches)
   model_name = kv.get('general.name') or kv.get('general.basename') or kv.get('_name_or_path') or args.model
