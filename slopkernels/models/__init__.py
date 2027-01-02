@@ -35,5 +35,5 @@ def load_model(arch:str, kv:dict, weights:dict[str, Tensor], max_context:int|Non
   check_supported(arch, weights["token_embd.weight"].device, draft=draft)
   if draft and "dflash.block_count" not in kv and not kv.get(f"{arch}.nextn_predict_layers"):
     raise ValueError(f"{arch} has no draft weights (pass --draft <FILE> for external drafters)")
-  extra = {k: v for k, v in (("ple_entry", ple_entry), ("n_draft", n_draft if draft else None)) if v is not None}
+  extra = {k: v for k, v in (("ple_entry", ple_entry), ("n_draft", n_draft or None)) if v is not None}
   return MODELS[arch].build(kv, weights, max_context=max_context, chunk_sizes=chunk_sizes, **extra)

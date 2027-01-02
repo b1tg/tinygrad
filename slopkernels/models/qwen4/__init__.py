@@ -20,7 +20,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   arch = unwrap(ops.amd_target(dev))[0]
   ndev, sharded = (len(dev), True) if isinstance(dev, tuple) else (1, False)
   mtp_i = c.n_blk
-  has_mtp = n_draft > 0 and not sharded and c.max_context > n_draft + 2
+  has_mtp = n_draft > 0 and c.max_context > n_draft + 2
   stop_ids = sorted({int(kv[k]) for k in ("tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id") if k in kv})
   weights = {k: v for k, v in weights.items()
              if not k.startswith("nextn.") and (not k.startswith("blk.") or int(k.split(".")[1]) < c.n_blk + has_mtp)}
