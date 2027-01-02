@@ -20,9 +20,6 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   arch = unwrap(ops.amd_target(dev))[0]
   ndev, sharded = (len(dev), True) if isinstance(dev, tuple) else (1, False)
   mtp_i = c.n_blk
-  if "dflash.block_count" in kv: raise NotImplementedError("qwen4 does not support external dflash draft")
-  if n_draft > 0 and f"blk.{mtp_i}.nextn.eh_proj.weight" not in weights:
-    raise ValueError("qwen4 GGUF has no embedded MTP layer")
   has_mtp = n_draft > 0 and not sharded and c.max_context > n_draft + 2
   stop_ids = sorted({int(kv[k]) for k in ("tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id") if k in kv})
   weights = {k: v for k, v in weights.items()
