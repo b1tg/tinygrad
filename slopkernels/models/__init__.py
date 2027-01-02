@@ -31,7 +31,7 @@ def check_supported(arch:str, device:str|tuple[str, ...]|None, draft:bool=False)
 
 def load_model(arch:str, kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_sizes:tuple[int, ...]|None=None,
                ple_entry:tuple[Tensor, tuple[int, ...], int]|None=None, n_draft:int|None=None) -> LLMRunner:
-  draft = "dflash.block_count" in kv or bool(n_draft)
+  draft = bool(n_draft)
   check_supported(arch, weights["token_embd.weight"].device, draft=draft)
   if draft and "dflash.block_count" not in kv and not kv.get(f"{arch}.nextn_predict_layers"):
     raise ValueError(f"{arch} has no draft weights (pass --draft <FILE> for external drafters)")
